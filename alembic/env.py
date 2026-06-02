@@ -7,9 +7,12 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from alembic import context
 from app.core.config import settings
 from app.core.database import Base
-
 # Import all models so that their metadata is registered on `Base`.
+from app.modules.centers import models as centers_models  # noqa: F401
 from app.modules.drones import models as drones_models  # noqa: F401
+from app.modules.jobs import models as jobs_models  # noqa: F401
+from app.modules.orders import models as orders_models  # noqa: F401
+from app.modules.users import models as users_models  # noqa: F401
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
