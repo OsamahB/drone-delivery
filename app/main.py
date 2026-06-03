@@ -7,20 +7,26 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import api_router
 from app.core.config import settings
 from app.core.database import engine
+from app.core.logging import configure_logging, get_logger
 from app.core.redis import redis_pool
+
+logger = get_logger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Manage resources tied to the application lifecycle."""
     # Startup: connections are created lazily by the pools.
+    logger.info("Starting %s (environment=%s)", settings.PROJECT_NAME, settings.ENVIRONMENT)
     yield
     # Shutdown: release database and Redis connections cleanly.
+    logger.info("Shutting down %s", settings.PROJECT_NAME)
     await engine.dispose()
     await redis_pool.disconnect()
 
 
 def create_app() -> FastAPI:
+    configure_logging()
     app = FastAPI(
         title=settings.PROJECT_NAME,
         debug=settings.DEBUG,

@@ -21,8 +21,18 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     API_V1_PREFIX: str = "/api/v1"
 
+    # Logging
+    LOG_LEVEL: str = "INFO"
+    LOG_JSON: bool = False
+
     # CORS (comma-separated string in env, e.g. "https://a.com,https://b.com" or "*")
     BACKEND_CORS_ORIGINS: str = "*"
+
+    # JWT / Authentication
+    JWT_SECRET_KEY: SecretStr
+    JWT_ALGORITHM: str = "HS256"
+    JWT_ISSUER: str = "drone-delivery-api"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 
     # PostgreSQL
     POSTGRES_HOST: str
@@ -47,10 +57,7 @@ class Settings(BaseSettings):
     def DATABASE_URL(self) -> str:
         user = quote_plus(self.POSTGRES_USER)
         password = quote_plus(self.POSTGRES_PASSWORD.get_secret_value())
-        return (
-            f"postgresql+asyncpg://{user}:{password}"
-            f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
-        )
+        return f"postgresql+asyncpg://{user}:{password}" f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
 
     @computed_field  # type: ignore[prop-decorator]
     @property
