@@ -47,6 +47,11 @@ class Settings(BaseSettings):
     REDIS_DB: int
     REDIS_PASSWORD: SecretStr | None = None
 
+    # How long to keep waiting for a drone to free up before giving up on a job
+    ASSIGN_WAIT_TIMEOUT_SECONDS: int = 15 * 60
+    # how often to re-check availability while waiting.
+    ASSIGN_WAIT_POLL_SECONDS: int = 10
+
     @computed_field  # type: ignore[prop-decorator]
     @property
     def cors_origins(self) -> list[str]:
