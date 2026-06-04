@@ -6,6 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.modules.drones.models import Drone
 from app.modules.users.models import User, UserType
 
 
@@ -21,6 +22,13 @@ class UserAlreadyExistsError(Exception):
     """Raised when provisioning a user whose ``name`` is already taken.
 
     Like :class:`AuthenticationError`, this is a domain-level error the router maps to an HTTP 409 response.
+    """
+
+
+class DroneAlreadyExistsError(Exception):
+    """Raised when provisioning a DRONE user whose ``serial_number`` is already taken.
+
+    Like :class:`UserAlreadyExistsError`, the router maps this to an HTTP 409 response.
     """
 
 
@@ -50,19 +58,34 @@ class UserService:
             raise AuthenticationError("Unknown user or incorrect user type")
         return user
 
-    async def create_user(self, *, name: str, ip_address: str, type: UserType) -> User:
+    async def create_user(self, *, name: str, ip_address: str, type: UserType, serial_number: str | None = None) -> User:
         """Provision a new user.
 
-        ``name`` is unique, so a clash with an existing record raises :class:`UserAlreadyExistsError` rather than surfacing a
-        raw DB error.
+        For a ``DRONE`` user we also create the backing :class:`Drone` row (identified by ``serial_number``) in the same
+        transaction, so a drone is never left half-provisioned without its login.
+
+        ``name`` and a drone's ``serial_number`` are both unique; a clash raises :class:`UserAlreadyExistsError` or
+        :class:`DroneAlreadyExistsError` respectively rather than surfacing a raw DB error.
         """
         user = User(name=name, ip_address=ip_address, type=type)
         self.db.add(user)
         try:
-            await self.db.commit()
+            await self.db.flush()
         except IntegrityError as exc:
             await self.db.rollback()
             raise UserAlreadyExistsError(f"A user named {name!r} already exists") from exc
+
+        if type is UserType.DRONE:
+            self.db.add(Drone(serial_number=serial_number, user_id=user.id))
+            try:
+                await self.db.commit()
+            except IntegrityError as exc:
+                await self.db.rollback()
+                raise DroneAlreadyExistsError(
+                    f"A drone with serial number {serial_number!r} already exists"
+                ) from exc
+        else:
+            await self.db.commit()
 
         await self.db.refresh(user)
         return user

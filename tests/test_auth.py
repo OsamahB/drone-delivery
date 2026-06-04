@@ -6,13 +6,20 @@ import pytest
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from httpx import AsyncClient
+from sqlalchemy.exc import IntegrityError
 
 from app.core.security import create_access_token, decode_access_token
 from app.dependencies import get_current_user, require_admin, require_drone
 from app.main import app
 from app.modules.users.models import User, UserType
 from app.modules.users.schemas import CurrentUser
-from app.modules.users.service import AuthenticationError, UserAlreadyExistsError, get_user_service
+from app.modules.users.service import (
+    AuthenticationError,
+    DroneAlreadyExistsError,
+    UserAlreadyExistsError,
+    UserService,
+    get_user_service,
+)
 
 
 class _FakeUserService:
@@ -39,7 +46,7 @@ class _FakeUserService:
             raise AuthenticationError("Unknown user or incorrect user type")
         return User(id=uuid4(), name=name, type=type, ip_address=ip_address)
 
-    async def create_user(self, *, name: str, ip_address: str, type: UserType) -> User:
+    async def create_user(self, *, name: str, ip_address: str, type: UserType, serial_number: str | None = None) -> User:
         if name in self.existing_names:
             raise UserAlreadyExistsError(f"A user named {name!r} already exists")
         user = User(
@@ -186,7 +193,7 @@ async def test_create_user_provisions_and_returns_the_record(client: AsyncClient
 
     response = await client.post(
         "/api/v1/users",
-        json={"name": "carol", "ip_address": "203.0.113.7", "type": "DRONE"},
+        json={"name": "carol", "ip_address": "203.0.113.7", "type": "DRONE", "serial_number": "DRN-0001"},
         headers=_admin_headers(),
     )
 
@@ -204,7 +211,7 @@ async def test_create_user_rejects_anonymous_callers(client: AsyncClient) -> Non
 
     response = await client.post(
         "/api/v1/users",
-        json={"name": "carol", "ip_address": "203.0.113.7", "type": "DRONE"},
+        json={"name": "carol", "ip_address": "203.0.113.7", "type": "DRONE", "serial_number": "DRN-0001"},
     )
 
     assert response.status_code == 401
@@ -216,7 +223,7 @@ async def test_create_user_forbids_non_admins(client: AsyncClient) -> None:
 
     response = await client.post(
         "/api/v1/users",
-        json={"name": "carol", "ip_address": "203.0.113.7", "type": "DRONE"},
+        json={"name": "carol", "ip_address": "203.0.113.7", "type": "DRONE", "serial_number": "DRN-0001"},
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -228,11 +235,39 @@ async def test_create_user_conflicts_on_duplicate_name(client: AsyncClient) -> N
 
     response = await client.post(
         "/api/v1/users",
-        json={"name": "carol", "ip_address": "203.0.113.7", "type": "DRONE"},
+        json={"name": "carol", "ip_address": "203.0.113.7", "type": "DRONE", "serial_number": "DRN-0001"},
         headers=_admin_headers(),
     )
 
     assert response.status_code == 409
+
+
+async def test_create_user_requires_serial_number_for_drone(client: AsyncClient) -> None:
+    service = _FakeUserService()
+    _use_service(service)
+
+    response = await client.post(
+        "/api/v1/users",
+        json={"name": "carol", "ip_address": "203.0.113.7", "type": "DRONE"},
+        headers=_admin_headers(),
+    )
+
+    assert response.status_code == 422
+    assert service.created == []
+
+
+async def test_create_user_rejects_serial_number_for_non_drone(client: AsyncClient) -> None:
+    service = _FakeUserService()
+    _use_service(service)
+
+    response = await client.post(
+        "/api/v1/users",
+        json={"name": "carol", "ip_address": "203.0.113.7", "type": "END_USER", "serial_number": "DRN-0001"},
+        headers=_admin_headers(),
+    )
+
+    assert response.status_code == 422
+    assert service.created == []
 
 
 async def test_create_user_rejects_invalid_payload(client: AsyncClient) -> None:
@@ -253,7 +288,7 @@ async def test_create_user_rejects_malformed_ip(client: AsyncClient) -> None:
 
     response = await client.post(
         "/api/v1/users",
-        json={"name": "carol", "ip_address": "not-an-ip", "type": "DRONE"},
+        json={"name": "carol", "ip_address": "not-an-ip", "type": "DRONE", "serial_number": "DRN-0001"},
         headers=_admin_headers(),
     )
 
@@ -271,9 +306,87 @@ async def test_create_user_canonicalises_ip(client: AsyncClient) -> None:
             "name": "carol",
             "ip_address": "2001:0db8:0000:0000:0000:0000:0000:0001",
             "type": "DRONE",
+            "serial_number": "DRN-0001",
         },
         headers=_admin_headers(),
     )
 
     assert response.status_code == 201
     assert response.json()["ip_address"] == "2001:db8::1"
+
+
+# --- UserService.create_user against a fake session -----------------------
+
+
+class _FakeSession:
+    """Minimal AsyncSession stand-in that can raise IntegrityError on flush or commit."""
+
+    def __init__(self, *, fail_on: str | None = None) -> None:
+        self.fail_on = fail_on  # "flush", "commit", or None
+        self.rolled_back = False
+        self.committed = False
+
+    def add(self, _obj: object) -> None:
+        pass
+
+    async def flush(self) -> None:
+        if self.fail_on == "flush":
+            raise IntegrityError("INSERT", {}, Exception('unique constraint "users_name_key"'))
+
+    async def commit(self) -> None:
+        if self.fail_on == "commit":
+            raise IntegrityError("INSERT", {}, Exception('unique constraint "ix_drones_serial_number"'))
+        self.committed = True
+
+    async def rollback(self) -> None:
+        self.rolled_back = True
+
+    async def refresh(self, _obj: object) -> None:
+        pass
+
+
+async def test_create_user_duplicate_drone_name_maps_to_user_exists() -> None:
+    # Regression: a DRONE whose name collides fails at flush(); it must surface as
+    # UserAlreadyExistsError (409), not an uncaught IntegrityError (500).
+    session = _FakeSession(fail_on="flush")
+    service = UserService(session)
+
+    with pytest.raises(UserAlreadyExistsError):
+        await service.create_user(
+            name="carol", ip_address="203.0.113.7", type=UserType.DRONE, serial_number="DRN-0001"
+        )
+    assert session.rolled_back is True
+
+
+async def test_create_user_duplicate_end_user_name_maps_to_user_exists() -> None:
+    session = _FakeSession(fail_on="flush")
+    service = UserService(session)
+
+    with pytest.raises(UserAlreadyExistsError):
+        await service.create_user(name="carol", ip_address="203.0.113.7", type=UserType.END_USER)
+    assert session.rolled_back is True
+
+
+async def test_create_user_duplicate_serial_maps_to_drone_exists() -> None:
+    # The drone INSERT fails at commit(); a serial clash maps to DroneAlreadyExistsError.
+    session = _FakeSession(fail_on="commit")
+    service = UserService(session)
+
+    with pytest.raises(DroneAlreadyExistsError):
+        await service.create_user(
+            name="carol", ip_address="203.0.113.7", type=UserType.DRONE, serial_number="DRN-0001"
+        )
+    assert session.rolled_back is True
+
+
+async def test_create_user_drone_success_commits() -> None:
+    session = _FakeSession()
+    service = UserService(session)
+
+    user = await service.create_user(
+        name="carol", ip_address="203.0.113.7", type=UserType.DRONE, serial_number="DRN-0001"
+    )
+
+    assert user.name == "carol"
+    assert session.committed is True
+    assert session.rolled_back is False

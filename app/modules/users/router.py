@@ -8,7 +8,13 @@ from app.core.logging import get_logger
 from app.core.security import create_access_token
 from app.dependencies import CurrentUserDep, require_admin
 from app.modules.users.schemas import CurrentUser, LoginRequest, Token, UserCreate, UserRead
-from app.modules.users.service import AuthenticationError, UserAlreadyExistsError, UserService, get_user_service
+from app.modules.users.service import (
+    AuthenticationError,
+    DroneAlreadyExistsError,
+    UserAlreadyExistsError,
+    UserService,
+    get_user_service,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 users_router = APIRouter(prefix="/users", tags=["users"])
@@ -88,7 +94,7 @@ async def read_me(current_user: CurrentUserDep) -> CurrentUser:
     responses={
         status.HTTP_401_UNAUTHORIZED: {"description": "Missing or invalid bearer token"},
         status.HTTP_403_FORBIDDEN: {"description": "Caller is not an admin"},
-        status.HTTP_409_CONFLICT: {"description": "A user with that name already exists"},
+        status.HTTP_409_CONFLICT: {"description": "A user with that name, or a drone with that serial number, already exists"},
     },
 )
 async def create_user(
@@ -106,8 +112,9 @@ async def create_user(
             name=payload.name,
             ip_address=payload.ip_address,
             type=payload.type,
+            serial_number=payload.serial_number,
         )
-    except UserAlreadyExistsError as exc:
+    except (UserAlreadyExistsError, DroneAlreadyExistsError) as exc:
         logger.warning("Failed to create user with name %r and type %r: %s", payload.name, payload.type, str(exc))
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     logger.info("Created user with name %r, type %r, and IP %r", payload.name, payload.type, payload.ip_address)

@@ -2,7 +2,7 @@ from datetime import datetime
 from ipaddress import ip_address as parse_ip_address
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.modules.users.models import UserType
 
@@ -25,20 +25,31 @@ class UserCreate(BaseModel):
         description="Source address the user is expected to authenticate from.",
     )
     type: UserType = Field(examples=["END_USER"])
+    serial_number: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        examples=["DRN-0001"],
+        description="Hardware serial of the drone. Required when ``type`` is ``DRONE`` and rejected otherwise.",
+    )
 
     @field_validator("ip_address")
     @classmethod
     def _normalize_ip(cls, value: str) -> str:
-        """Validate and canonicalise the address.
-
-        Login matches the stored ``ip_address`` against the caller's address by exact string equality, so we reject anything
-        that isn't a valid IP and normalise it (e.g. compacting IPv6) to a single canonical form. The runtime side is
-        normalised identically in ``router._client_ip``.
-        """
+        """Validate and canonicalise the address."""
         try:
             return str(parse_ip_address(value.strip()))
         except ValueError as exc:
             raise ValueError("ip_address must be a valid IPv4 or IPv6 address") from exc
+
+    @model_validator(mode="after")
+    def _check_serial_number(self) -> "UserCreate":
+        """Tie ``serial_number`` to the user ``type``."""
+        if self.type is UserType.DRONE and self.serial_number is None:
+            raise ValueError("serial_number is required when type is DRONE")
+        if self.type is not UserType.DRONE and self.serial_number is not None:
+            raise ValueError("serial_number is only allowed when type is DRONE")
+        return self
 
 
 class UserRead(BaseModel):
