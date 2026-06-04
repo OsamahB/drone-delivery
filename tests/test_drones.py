@@ -6,11 +6,14 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import BackgroundTasks
 from httpx import AsyncClient
+from sqlalchemy.exc import IntegrityError
 
 from app.core.security import create_access_token
 from app.main import app
 from app.modules.drones.models import Drone, DroneStatus
 from app.modules.drones.service import (
+    DroneAlreadyExistsError,
+    DroneNotFixableError,
     DroneNotFoundError,
     DroneService,
     NoAssignedOrderError,
@@ -30,11 +33,14 @@ _JEDDAH = {"lat": 21.4858, "lng": 39.1925}
 
 
 def _make_drone(
-    *, status: DroneStatus = DroneStatus.AVAILABLE, lat: float | None = 24.7136
+    *,
+    status: DroneStatus = DroneStatus.AVAILABLE,
+    lat: float | None = 24.7136,
+    serial_number: str = "DRN-0001",
 ) -> Drone:
     return Drone(
         id=uuid4(),
-        serial_number="DRN-0001",
+        serial_number=serial_number,
         user_id=uuid4(),
         status=status,
         lat=lat,
@@ -76,11 +82,13 @@ class _FakeDroneService:
         self,
         *,
         drone: Drone | None = None,
+        drones: list[Drone] | None = None,
         job: Job | None = None,
         order: Order | None = None,
         error: Exception | None = None,
     ) -> None:
         self.drone = drone
+        self.drones = drones or []
         self.job = job
         self.order = order
         self.error = error
@@ -111,9 +119,7 @@ class _FakeDroneService:
         assert self.drone is not None
         return self.drone
 
-    async def update_location(
-        self, user_id: UUID, *, lat: float, lng: float
-    ) -> tuple[Drone, Job | None, Order | None]:
+    async def update_location(self, user_id: UUID, *, lat: float, lng: float) -> tuple[Drone, Job | None, Order | None]:
         self.calls.append(("update_location", user_id, lat, lng))
         if self.error is not None:
             raise self.error
@@ -121,6 +127,33 @@ class _FakeDroneService:
         self.drone.lat = lat
         self.drone.lng = lng
         return self.drone, self.job, self.order
+
+    async def list_drones(
+        self,
+        *,
+        status: DroneStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Drone]:
+        self.calls.append(("list_drones", status, limit, offset))
+        return self.drones
+
+    async def admin_update_drone(
+        self,
+        drone_id: UUID,
+        background_tasks: BackgroundTasks,
+        *,
+        serial_number: str | None = None,
+        mark_broken: bool = False,
+        mark_fixed: bool = False,
+    ) -> Drone:
+        self.calls.append(("admin_update_drone", drone_id, serial_number, mark_broken, mark_fixed))
+        if self.error is not None:
+            raise self.error
+        assert self.drone is not None
+        if serial_number is not None:
+            self.drone.serial_number = serial_number
+        return self.drone
 
 
 def _use_service(service: object) -> None:
@@ -153,9 +186,7 @@ async def test_get_assigned_order_rejects_anonymous_callers(client: AsyncClient)
 async def test_drone_endpoints_forbid_non_drones(client: AsyncClient, user_type: str) -> None:
     _use_service(_FakeDroneService())
 
-    response = await client.get(
-        "/api/v1/drones/me/assigned-order", headers=_headers(user_type=user_type)
-    )
+    response = await client.get("/api/v1/drones/me/assigned-order", headers=_headers(user_type=user_type))
 
     assert response.status_code == 403
 
@@ -201,9 +232,7 @@ async def test_update_assigned_order_grabs_on_picked_up(client: AsyncClient) -> 
     service = _FakeDroneService(drone=drone, job=job, order=order)
     _use_service(service)
 
-    response = await client.patch(
-        "/api/v1/drones/me/assigned-order", json={"status": "PICKED_UP"}, headers=_headers()
-    )
+    response = await client.patch("/api/v1/drones/me/assigned-order", json={"status": "PICKED_UP"}, headers=_headers())
 
     assert response.status_code == 200
     assert response.json()["order_status"] == "PICKED_UP"
@@ -214,17 +243,13 @@ async def test_update_assigned_order_grabs_on_picked_up(client: AsyncClient) -> 
     "status,delivered",
     [("DELIVERED", True), ("FAILED", False)],
 )
-async def test_update_assigned_order_completes_on_terminal_status(
-    client: AsyncClient, status: str, delivered: bool
-) -> None:
+async def test_update_assigned_order_completes_on_terminal_status(client: AsyncClient, status: str, delivered: bool) -> None:
     order = _make_order(status=OrderStatus(status))
     job = _make_job(order.id, status=JobStatus(status))
     service = _FakeDroneService(drone=_make_drone(), job=job, order=order)
     _use_service(service)
 
-    response = await client.patch(
-        "/api/v1/drones/me/assigned-order", json={"status": status}, headers=_headers()
-    )
+    response = await client.patch("/api/v1/drones/me/assigned-order", json={"status": status}, headers=_headers())
 
     assert response.status_code == 200
     assert response.json()["order_status"] == status
@@ -261,9 +286,7 @@ async def test_heartbeat_records_location_and_returns_snapshot(client: AsyncClie
     service = _FakeDroneService(drone=_make_drone(status=DroneStatus.AVAILABLE))
     _use_service(service)
 
-    response = await client.post(
-        "/api/v1/drones/me/heartbeat", json={"lat": 1.5, "lng": 2.5}, headers=_headers()
-    )
+    response = await client.post("/api/v1/drones/me/heartbeat", json={"lat": 1.5, "lng": 2.5}, headers=_headers())
 
     assert response.status_code == 200
     body = response.json()
@@ -275,11 +298,180 @@ async def test_heartbeat_records_location_and_returns_snapshot(client: AsyncClie
 async def test_heartbeat_rejects_out_of_range_coordinates(client: AsyncClient) -> None:
     _use_service(_FakeDroneService(drone=_make_drone()))
 
-    response = await client.post(
-        "/api/v1/drones/me/heartbeat", json={"lat": 999, "lng": 0}, headers=_headers()
+    response = await client.post("/api/v1/drones/me/heartbeat", json={"lat": 999, "lng": 0}, headers=_headers())
+
+    assert response.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Admin fleet management: list drones, mark broken / fixed. Admin-only.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("user_type", ["DRONE", "END_USER"])
+async def test_list_drones_forbids_non_admins(client: AsyncClient, user_type: str) -> None:
+    _use_service(_FakeDroneService())
+
+    response = await client.get("/api/v1/drones", headers=_headers(user_type=user_type))
+
+    assert response.status_code == 403
+
+
+async def test_list_drones_returns_fleet(client: AsyncClient) -> None:
+    fleet = [_make_drone(), _make_drone(status=DroneStatus.MAINTENANCE, lat=None)]
+    for drone in fleet:
+        drone.created_at = datetime.now(UTC)
+    service = _FakeDroneService(drones=fleet)
+    _use_service(service)
+
+    response = await client.get("/api/v1/drones", headers=_headers(user_type="ADMIN"))
+
+    assert response.status_code == 200
+    assert {d["id"] for d in response.json()} == {str(d.id) for d in fleet}
+
+
+async def test_list_drones_forwards_status_and_pagination(client: AsyncClient) -> None:
+    service = _FakeDroneService(drones=[])
+    _use_service(service)
+
+    response = await client.get(
+        "/api/v1/drones?status=MAINTENANCE&limit=10&offset=5",
+        headers=_headers(user_type="ADMIN"),
+    )
+
+    assert response.status_code == 200
+    _, drone_status, limit, offset = service.calls[0]
+    assert drone_status == DroneStatus.MAINTENANCE
+    assert (limit, offset) == (10, 5)
+
+
+@pytest.mark.parametrize("user_type", ["DRONE", "END_USER"])
+async def test_update_drone_status_forbids_non_admins(client: AsyncClient, user_type: str) -> None:
+    service = _FakeDroneService(drone=_make_drone())
+    _use_service(service)
+
+    response = await client.patch(
+        f"/api/v1/drones/{uuid4()}",
+        json={"status": "MAINTENANCE"},
+        headers=_headers(user_type=user_type),
+    )
+
+    assert response.status_code == 403
+    assert service.calls == []
+
+
+async def test_update_drone_status_marks_broken(client: AsyncClient) -> None:
+    drone_id = uuid4()
+    service = _FakeDroneService(drone=_make_drone(status=DroneStatus.MAINTENANCE))
+    _use_service(service)
+
+    response = await client.patch(
+        f"/api/v1/drones/{drone_id}",
+        json={"status": "MAINTENANCE"},
+        headers=_headers(user_type="ADMIN"),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "MAINTENANCE"
+    assert service.calls == [("admin_update_drone", drone_id, None, True, False)]
+
+
+async def test_update_drone_status_marks_fixed(client: AsyncClient) -> None:
+    drone_id = uuid4()
+    service = _FakeDroneService(drone=_make_drone(status=DroneStatus.AVAILABLE))
+    _use_service(service)
+
+    response = await client.patch(
+        f"/api/v1/drones/{drone_id}",
+        json={"status": "AVAILABLE"},
+        headers=_headers(user_type="ADMIN"),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "AVAILABLE"
+    assert service.calls == [("admin_update_drone", drone_id, None, False, True)]
+
+
+async def test_update_drone_status_404_when_missing(client: AsyncClient) -> None:
+    _use_service(_FakeDroneService(error=DroneNotFoundError("missing")))
+
+    response = await client.patch(
+        f"/api/v1/drones/{uuid4()}",
+        json={"status": "AVAILABLE"},
+        headers=_headers(user_type="ADMIN"),
+    )
+
+    assert response.status_code == 404
+
+
+async def test_update_drone_status_rejects_unknown_status(client: AsyncClient) -> None:
+    _use_service(_FakeDroneService(drone=_make_drone()))
+
+    response = await client.patch(
+        f"/api/v1/drones/{uuid4()}",
+        json={"status": "DELIVERING"},  # not an admin-settable status
+        headers=_headers(user_type="ADMIN"),
     )
 
     assert response.status_code == 422
+
+
+async def test_update_drone_renames_serial_number(client: AsyncClient) -> None:
+    drone_id = uuid4()
+    service = _FakeDroneService(drone=_make_drone(serial_number="OLD-1"))
+    _use_service(service)
+
+    response = await client.patch(
+        f"/api/v1/drones/{drone_id}",
+        json={"serial_number": "NEW-1"},
+        headers=_headers(user_type="ADMIN"),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["serial_number"] == "NEW-1"
+    assert service.calls == [("admin_update_drone", drone_id, "NEW-1", False, False)]
+
+
+async def test_update_drone_renames_and_marks_broken(client: AsyncClient) -> None:
+    drone_id = uuid4()
+    service = _FakeDroneService(drone=_make_drone(status=DroneStatus.MAINTENANCE, serial_number="OLD-1"))
+    _use_service(service)
+
+    response = await client.patch(
+        f"/api/v1/drones/{drone_id}",
+        json={"serial_number": "NEW-1", "status": "MAINTENANCE"},
+        headers=_headers(user_type="ADMIN"),
+    )
+
+    assert response.status_code == 200
+    # The rename and the status change are applied in a single atomic call.
+    assert service.calls == [("admin_update_drone", drone_id, "NEW-1", True, False)]
+
+
+async def test_update_drone_rejects_empty_body(client: AsyncClient) -> None:
+    service = _FakeDroneService(drone=_make_drone())
+    _use_service(service)
+
+    response = await client.patch(
+        f"/api/v1/drones/{uuid4()}",
+        json={},
+        headers=_headers(user_type="ADMIN"),
+    )
+
+    assert response.status_code == 422
+    assert service.calls == []
+
+
+async def test_update_drone_409_on_duplicate_serial(client: AsyncClient) -> None:
+    _use_service(_FakeDroneService(error=DroneAlreadyExistsError("taken")))
+
+    response = await client.patch(
+        f"/api/v1/drones/{uuid4()}",
+        json={"serial_number": "DUPE"},
+        headers=_headers(user_type="ADMIN"),
+    )
+
+    assert response.status_code == 409
 
 
 # ---------------------------------------------------------------------------
@@ -293,9 +485,7 @@ def _svc() -> tuple[DroneService, AsyncMock]:
     return DroneService(db), db
 
 
-def _drone(
-    status: DroneStatus = DroneStatus.AVAILABLE, lat: float | None = 24.7, lng: float | None = 46.6
-) -> MagicMock:
+def _drone(status: DroneStatus = DroneStatus.AVAILABLE, lat: float | None = 24.7, lng: float | None = 46.6) -> MagicMock:
     drone = MagicMock()
     drone.id = uuid4()
     drone.status = status
@@ -493,3 +683,110 @@ async def test_update_location_records_position() -> None:
     assert drone.lat == 10.0 and drone.lng == 20.0
     assert job is None and order is None
     db.commit.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Admin fleet management service logic.
+# ---------------------------------------------------------------------------
+
+
+async def test_admin_update_drone_marks_broken_via_apply_break() -> None:
+    service, db = _svc()
+    drone = _drone(DroneStatus.DELIVERING)
+    service._get_drone_by_id = AsyncMock(return_value=drone)
+    service._apply_break = AsyncMock(return_value=None)
+    background_tasks = BackgroundTasks()
+
+    result = await service.admin_update_drone(drone.id, background_tasks, mark_broken=True)
+
+    assert result is drone
+    service._get_drone_by_id.assert_awaited_once()
+    service._apply_break.assert_awaited_once_with(drone)
+    db.commit.assert_awaited_once()
+
+
+async def test_admin_update_drone_marks_fixed_returns_to_service() -> None:
+    service, db = _svc()
+    drone = _drone(DroneStatus.MAINTENANCE)
+    service._get_drone_by_id = AsyncMock(return_value=drone)
+
+    result = await service.admin_update_drone(drone.id, BackgroundTasks(), mark_fixed=True)
+
+    assert result is drone
+    assert drone.status == DroneStatus.AVAILABLE
+    # available_at is bumped so the freed drone sorts fairly against other idle drones.
+    assert isinstance(drone.available_at, datetime)
+    db.commit.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "status",
+    [DroneStatus.AVAILABLE, DroneStatus.DELIVERING, DroneStatus.EN_ROUTE_TO_PICKUP],
+)
+async def test_admin_update_drone_refuses_to_fix_a_drone_not_in_maintenance(
+    status: DroneStatus,
+) -> None:
+    service, db = _svc()
+    drone = _drone(status)
+    service._get_drone_by_id = AsyncMock(return_value=drone)
+
+    with pytest.raises(DroneNotFixableError):
+        await service.admin_update_drone(drone.id, BackgroundTasks(), mark_fixed=True)
+
+    # A busy drone is never silently freed mid-flight, and nothing is committed.
+    assert drone.status == status
+    db.commit.assert_not_awaited()
+
+
+async def test_admin_update_drone_renames_serial_number() -> None:
+    service, db = _svc()
+    drone = _drone()
+    drone.serial_number = "OLD-1"
+    service._get_drone_by_id = AsyncMock(return_value=drone)
+
+    result = await service.admin_update_drone(drone.id, BackgroundTasks(), serial_number="NEW-1")
+
+    assert result is drone
+    assert drone.serial_number == "NEW-1"
+    db.commit.assert_awaited_once()
+    db.refresh.assert_awaited_once_with(drone)
+
+
+async def test_admin_update_drone_renames_and_fixes_atomically() -> None:
+    service, db = _svc()
+    drone = _drone(DroneStatus.MAINTENANCE)
+    drone.serial_number = "OLD-1"
+    service._get_drone_by_id = AsyncMock(return_value=drone)
+
+    await service.admin_update_drone(drone.id, BackgroundTasks(), serial_number="NEW-1", mark_fixed=True)
+
+    # Both changes land in a single transaction.
+    assert drone.serial_number == "NEW-1"
+    assert drone.status == DroneStatus.AVAILABLE
+    db.commit.assert_awaited_once()
+
+
+async def test_admin_update_drone_raises_on_duplicate_serial() -> None:
+    service, db = _svc()
+    drone = _drone()
+    drone.serial_number = "OLD-1"
+    service._get_drone_by_id = AsyncMock(return_value=drone)
+    db.commit = AsyncMock(side_effect=IntegrityError("dupe", {}, Exception()))
+
+    with pytest.raises(DroneAlreadyExistsError):
+        await service.admin_update_drone(drone.id, BackgroundTasks(), serial_number="TAKEN")
+
+    db.rollback.assert_awaited_once()
+
+
+async def test_list_drones_applies_status_filter() -> None:
+    service, db = _svc()
+    fleet = [_drone(), _drone()]
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = fleet
+    db.execute = AsyncMock(return_value=result)
+
+    drones = await service.list_drones(status=DroneStatus.AVAILABLE, limit=10, offset=5)
+
+    assert list(drones) == fleet
+    db.execute.assert_awaited_once()

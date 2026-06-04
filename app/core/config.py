@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     # how often to re-check availability while waiting.
     ASSIGN_WAIT_POLL_SECONDS: int = 10
 
+    # Assumed cruising speed of a drone, used to estimate delivery ETAs.
+    DRONE_SPEED_KMPH: float = 60.0
+
     @computed_field  # type: ignore[prop-decorator]
     @property
     def cors_origins(self) -> list[str]:

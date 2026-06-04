@@ -24,8 +24,7 @@ async def get_current_user(
 ) -> CurrentUser:
     """Validate the bearer JWT and return the caller's identity from its claims.
 
-    Identity and role are read straight from the signed token, so authenticated
-    requests don't require a database round-trip.
+    Identity and role are read straight from the signed token, so authenticated requests don't require a database round-trip.
     """
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise _CREDENTIALS_EXCEPTION
@@ -62,3 +61,6 @@ CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]
 require_admin = require_roles(UserType.ADMIN)
 require_end_user = require_roles(UserType.END_USER)
 require_drone = require_roles(UserType.DRONE)
+# Order reads are shared: an end user sees their own orders, an admin sees any
+# (the service branches on the caller's role).
+require_end_user_or_admin = require_roles(UserType.END_USER, UserType.ADMIN)
