@@ -85,9 +85,13 @@ async def test_fail_job_sets_both_statuses_to_failed() -> None:
 
     await service._fail_job(job.id, job.order_id)
 
-    compiled = [str(stmt.compile(compile_kwargs={"literal_binds": True})) for stmt in captured]
-    assert any(JobStatus.FAILED.value in c for c in compiled)
-    assert any(OrderStatus.FAILED.value in c for c in compiled)
+    # Compile to inspect bound parameters; literal_binds can't render the JSONB
+    # status_logs concatenation, so check the parameter values instead.
+    compiled = [stmt.compile() for stmt in captured]
+    sql = [str(c) for c in compiled]
+    assert any("jobs" in s for s in sql)
+    assert any("orders" in s for s in sql)
+    assert all(c.params["status"].value == OrderStatus.FAILED.value for c in compiled)
     db.commit.assert_awaited_once()
 
 

@@ -1,15 +1,23 @@
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends
+from fastapi import BackgroundTasks, Depends
 from sqlalchemy import ColumnElement, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
-from tenacity import AsyncRetrying, RetryCallState, RetryError, retry_if_result, stop_after_delay, wait_fixed
+from tenacity import (
+    AsyncRetrying,
+    RetryCallState,
+    RetryError,
+    retry_if_result,
+    stop_after_delay,
+    wait_fixed,
+)
 
 from app.core.config import get_settings
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.core.logging import get_logger
 from app.modules.drones.models import Drone, DroneStatus
 from app.modules.jobs.models import Job, JobStatus
@@ -20,6 +28,35 @@ settings = get_settings()
 
 # Mean radius of the Earth in kilometres, used for great-circle distances.
 EARTH_RADIUS_KM = 6371.0
+
+# How long to keep waiting for a drone to free up before giving up on a job, and
+# how often to re-check availability while waiting. Snapshotted from settings at
+# import time so they can be referenced (and patched in tests) at module scope.
+ASSIGN_WAIT_TIMEOUT_SECONDS = settings.ASSIGN_WAIT_TIMEOUT_SECONDS
+ASSIGN_WAIT_POLL_SECONDS = settings.ASSIGN_WAIT_POLL_SECONDS
+
+
+class DroneError(Exception):
+    """Base class for drone-action domain errors.
+
+    Kept transport-agnostic (no HTTP status); the router maps each subclass to a
+    response code, mirroring the centers module's error style.
+    """
+
+
+class DroneNotFoundError(DroneError):
+    """No :class:`Drone` row is registered for the calling drone-user."""
+
+
+class NoAssignedOrderError(DroneError):
+    """The drone has no in-flight order for the requested action."""
+
+
+def _log_entry(state: str, **extra: str) -> dict[str, str]:
+    """Build a status-log entry stamped with the current UTC time."""
+    entry: dict[str, str] = {"status": state, "timestamp": datetime.now(UTC).isoformat()}
+    entry.update(extra)
+    return entry
 
 
 def _haversine_km(
@@ -92,13 +129,13 @@ class DroneService:
                 lat,
                 lng,
                 retry_state.attempt_number,
-                settings.ASSIGN_WAIT_POLL_SECONDS,
+                ASSIGN_WAIT_POLL_SECONDS,
             )
 
         retrying = AsyncRetrying(
             retry=retry_if_result(lambda drone: drone is None),
-            wait=wait_fixed(settings.ASSIGN_WAIT_POLL_SECONDS),
-            stop=stop_after_delay(settings.ASSIGN_WAIT_TIMEOUT_SECONDS),
+            wait=wait_fixed(ASSIGN_WAIT_POLL_SECONDS),
+            stop=stop_after_delay(ASSIGN_WAIT_TIMEOUT_SECONDS),
             before_sleep=_log_before_sleep,
         )
         try:
@@ -118,7 +155,7 @@ class DroneService:
                 + [
                     {
                         "status": JobStatus.FAILED.value,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "timestamp": datetime.now(UTC).isoformat(),
                         "reason": "No available drone",
                     }
                 ],
@@ -133,7 +170,7 @@ class DroneService:
                 + [
                     {
                         "status": OrderStatus.FAILED.value,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "timestamp": datetime.now(UTC).isoformat(),
                         "reason": "No available drone",
                     }
                 ],
@@ -150,7 +187,16 @@ class DroneService:
         pass
 
     async def assign_drone_to_job(self, job_id: UUID) -> None:
-        """Assign a drone to a delivery job, updating its status to EN_ROUTE_TO_PICKUP."""
+        """Assign the nearest available drone to a delivery job.
+
+        This is the sole assignment path: on order creation (and on a handoff re-open)
+        the job is pushed to the closest available drone. The chosen drone moves to
+        ``EN_ROUTE_TO_PICKUP`` and the job to ``ASSIGNED``; the drone then just checks
+        its assigned job and serves it (grab → complete). The **order stays ``PENDING``**:
+        it only becomes ``PICKED_UP`` once the drone actually grabs the goods (see the
+        drone "grab" endpoint), so a not-yet-collected order can still be withdrawn by
+        its owner.
+        """
         job = await self.db.get(Job, job_id)
         if job is None:
             raise ValueError(f"Job {job_id} not found")
@@ -168,7 +214,7 @@ class DroneService:
             logger.warning(
                 "No drone became available for job %r within %ss; failing job and order",
                 str(job_id),
-                settings.ASSIGN_WAIT_TIMEOUT_SECONDS,
+                ASSIGN_WAIT_TIMEOUT_SECONDS,
             )
             await self._fail_job(job_id, order_id)
             return
@@ -183,31 +229,233 @@ class DroneService:
                 + [
                     {
                         "status": JobStatus.ASSIGNED.value,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "timestamp": datetime.now(UTC).isoformat(),
                     }
                 ],
             )
         )
-        await self.db.execute(
-            update(Order)
-            .where(Order.id == order_id)
-            .values(
-                status=OrderStatus.PICKED_UP,
-                status_logs=Order.status_logs
-                + [
-                    {
-                        "status": OrderStatus.PICKED_UP.value,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    }
-                ],
-            )
-        )
+        # The order is intentionally left PENDING here: it advances to PICKED_UP only
+        # when the drone confirms it has grabbed the goods, not at assignment time.
         await self.db.commit()
         await self._send_drone_command(
             nearest_drone.id,
             origin=origin,
             destination=destination,
         )
+
+    async def _get_drone_for_user(self, user_id: UUID, *, lock: bool = False) -> Drone:
+        """Return the :class:`Drone` backing the calling drone-user.
+
+        Raises :class:`DroneNotFoundError` if the user has no drone. When ``lock`` is
+        set the row is selected ``FOR UPDATE`` so a mutating action serialises against
+        other actions on the same drone.
+        """
+        stmt = select(Drone).where(Drone.user_id == user_id)
+        if lock:
+            stmt = stmt.with_for_update()
+        drone = (await self.db.execute(stmt)).scalar_one_or_none()
+        if drone is None:
+            raise DroneNotFoundError(f"No drone is registered for user {user_id}")
+        return drone
+
+    async def _get_active_job(
+        self, drone_id: UUID, statuses: Sequence[JobStatus], *, lock: bool = False
+    ) -> Job | None:
+        """Return the drone's single in-flight job in one of ``statuses`` (or ``None``)."""
+        stmt = (
+            select(Job)
+            .where(Job.drone_id == drone_id, Job.status.in_(statuses))
+            .order_by(Job.created_at.desc())
+            .limit(1)
+        )
+        if lock:
+            stmt = stmt.with_for_update()
+        return (await self.db.execute(stmt)).scalar_one_or_none()
+
+    async def _lock_order(self, order_id: UUID) -> Order:
+        """Load an order ``FOR UPDATE`` so its status can be advanced atomically."""
+        stmt = select(Order).where(Order.id == order_id).with_for_update()
+        return (await self.db.execute(stmt)).scalar_one()
+
+    async def get_assigned_order(self, user_id: UUID) -> tuple[Job, Order]:
+        """Return the order/job the calling drone is currently working.
+
+        Raises :class:`NoAssignedOrderError` if the drone has nothing in flight.
+        """
+        drone = await self._get_drone_for_user(user_id)
+        job = await self._get_active_job(drone.id, (JobStatus.ASSIGNED, JobStatus.PICKED_UP))
+        if job is None:
+            raise NoAssignedOrderError("This drone has no assigned order")
+        order = await self.db.get(Order, job.order_id)
+        assert order is not None  # the job's FK guarantees the order exists
+        return job, order
+
+    async def grab_order(self, user_id: UUID) -> tuple[Job, Order]:
+        """Pick up the goods for the job this drone was assigned.
+
+        Advances the job and order to ``PICKED_UP`` and the drone to ``DELIVERING``.
+        The job already encodes the pickup location, so this serves both pickup sources
+        — the original origin and a broken drone's location (handoff) — uniformly.
+        Raises :class:`NoAssignedOrderError` if the drone has no assigned job to grab.
+        """
+        drone = await self._get_drone_for_user(user_id, lock=True)
+        job = await self._get_active_job(drone.id, (JobStatus.ASSIGNED,), lock=True)
+        if job is None:
+            raise NoAssignedOrderError("This drone has no assigned order to grab")
+        order = await self._lock_order(job.order_id)
+        job.status = JobStatus.PICKED_UP
+        job.status_logs.append(_log_entry(JobStatus.PICKED_UP.value))
+        order.status = OrderStatus.PICKED_UP
+        order.status_logs.append(_log_entry(OrderStatus.PICKED_UP.value))
+        drone.status = DroneStatus.DELIVERING
+        await self.db.commit()
+        return job, order
+
+    async def complete_order(self, user_id: UUID, *, delivered: bool) -> tuple[Job, Order]:
+        """Mark the in-flight order ``DELIVERED`` or ``FAILED`` and free the drone.
+
+        On either outcome the drone returns to ``AVAILABLE`` at its current location.
+        Raises :class:`NoAssignedOrderError` if the drone isn't carrying an order.
+        """
+        drone = await self._get_drone_for_user(user_id, lock=True)
+        job = await self._get_active_job(drone.id, (JobStatus.PICKED_UP,), lock=True)
+        if job is None:
+            raise NoAssignedOrderError("This drone is not carrying an order to complete")
+        order = await self._lock_order(job.order_id)
+        job_status = JobStatus.DELIVERED if delivered else JobStatus.FAILED
+        order_status = OrderStatus.DELIVERED if delivered else OrderStatus.FAILED
+        job.status = job_status
+        job.status_logs.append(_log_entry(job_status.value))
+        order.status = order_status
+        order.status_logs.append(_log_entry(order_status.value))
+        drone.status = DroneStatus.AVAILABLE
+        drone.available_at = datetime.now(UTC)
+        await self.db.commit()
+        return job, order
+
+    async def mark_broken(self, user_id: UUID, background_tasks: BackgroundTasks) -> Drone:
+        """Mark the calling drone broken and hand off any goods it was carrying.
+
+        The drone stops and moves to ``MAINTENANCE``. Handling of its in-flight job
+        depends on whether the goods had been collected:
+
+        * **Already picked up** — the current job is ``FAILED``. If the drone has a known
+          position, a **brand-new** handoff job is created there (so a *different* drone
+          collects the goods) and the order is ``PAUSED`` until that handoff completes; a
+          fresh job (rather than re-opening the old one) keeps the broken delivery's history
+          intact and survives even if this drone is later fixed (see §4). If the drone never
+          reported a position, the goods can't be located for a handoff, so the order is
+          ``FAILED`` for manual recovery instead of being re-dispatched to the wrong origin.
+        * **Not yet picked up** — the goods are still at the origin, so the existing job
+          is simply re-opened (``PENDING``, drone cleared) for another drone.
+
+        The job that needs a drone is then re-run through the assignment engine.
+        """
+        drone = await self._get_drone_for_user(user_id, lock=True)
+        job = await self._get_active_job(
+            drone.id, (JobStatus.ASSIGNED, JobStatus.PICKED_UP), lock=True
+        )
+
+        reassign_job_id: UUID | None = None
+        if job is not None:
+            if job.status == JobStatus.PICKED_UP:
+                # Goods are physically with the drone: the in-flight delivery is aborted.
+                job.status = JobStatus.FAILED
+                job.status_logs.append(
+                    _log_entry(
+                        JobStatus.FAILED.value,
+                        reason=f"Carrier drone {drone.id} broke mid-delivery",
+                    )
+                )
+                order = await self._lock_order(job.order_id)
+                if drone.lat is not None and drone.lng is not None:
+                    # Known location: put up a fresh handoff job there so a *different*
+                    # drone collects the goods; pause the order until that completes.
+                    order.status = OrderStatus.PAUSED
+                    order.status_logs.append(
+                        _log_entry(
+                            OrderStatus.PAUSED.value,
+                            reason=f"Carrier drone {drone.id} broke; awaiting handoff",
+                        )
+                    )
+                    handoff = Job(
+                        order_id=order.id,
+                        pickup_lat=drone.lat,
+                        pickup_lng=drone.lng,
+                        dropoff_lat=job.dropoff_lat,
+                        dropoff_lng=job.dropoff_lng,
+                        status_logs=[
+                            _log_entry(
+                                JobStatus.PENDING.value,
+                                reason=f"Handoff from broken drone {drone.id}",
+                            )
+                        ],
+                    )
+                    self.db.add(handoff)
+                    await self.db.flush()  # populate handoff.id for the reassign task
+                    reassign_job_id = handoff.id
+                else:
+                    # The goods are with the drone but it never reported a position, so a
+                    # handoff can't be dispatched to collect them. Fail the order for manual
+                    # recovery rather than re-dispatching to the (now-wrong) origin.
+                    order.status = OrderStatus.FAILED
+                    order.status_logs.append(
+                        _log_entry(
+                            OrderStatus.FAILED.value,
+                            reason=(
+                                f"Carrier drone {drone.id} broke with no known location; "
+                                "manual recovery required"
+                            ),
+                        )
+                    )
+            else:
+                # Goods never collected: re-open the same job (still at the origin).
+                job.drone_id = None
+                job.status = JobStatus.PENDING
+                job.status_logs.append(
+                    _log_entry(
+                        JobStatus.PENDING.value,
+                        reason=f"Re-opened for handoff from broken drone {drone.id}",
+                    )
+                )
+                reassign_job_id = job.id
+
+        drone.status = DroneStatus.MAINTENANCE
+        await self.db.commit()
+
+        if reassign_job_id is not None:
+            # Re-run the assignment engine so a currently-available (and therefore
+            # different) drone is proposed for the handed-off goods.
+            background_tasks.add_task(self._reassign_job, reassign_job_id)
+        return drone
+
+    async def update_location(
+        self, user_id: UUID, *, lat: float, lng: float
+    ) -> tuple[Drone, Job | None, Order | None]:
+        """Record a drone's position (heartbeat) and return a status snapshot.
+
+        The snapshot carries the drone plus its in-flight job/order (if any) so the
+        caller can report what the drone is currently working without a second request.
+        """
+        # TODO: use redis to implement a more real-time heartbeat channel, instead of polling the DB on each update.
+        drone = await self._get_drone_for_user(user_id, lock=True)
+        drone.lat = lat
+        drone.lng = lng
+        await self.db.commit()
+        job = await self._get_active_job(drone.id, (JobStatus.ASSIGNED, JobStatus.PICKED_UP))
+        order = await self.db.get(Order, job.order_id) if job is not None else None
+        return drone, job, order
+
+    async def _reassign_job(self, job_id: UUID) -> None:
+        """Background task: re-run drone assignment for a re-opened handoff job."""
+        async with SessionLocal() as db:
+            service = DroneService(db)
+            try:
+                await service.assign_drone_to_job(job_id)
+            except Exception as e:  # pragma: no cover - background best-effort
+                logger.error(
+                    "Failed to reassign handoff job %r: %s", str(job_id), str(e), exc_info=True
+                )
 
 
 async def get_drone_service(db: Annotated[AsyncSession, Depends(get_db)]) -> DroneService:
