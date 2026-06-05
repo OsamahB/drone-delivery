@@ -5,15 +5,14 @@ from uuid import UUID
 
 import redis.asyncio as redis
 from fastapi import BackgroundTasks, Depends
-from sqlalchemy import ColumnElement, func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import InstrumentedAttribute
 from tenacity import AsyncRetrying, RetryCallState, RetryError, retry_if_result, stop_after_delay, wait_fixed
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal, get_db
-from app.core.geo import EARTH_RADIUS_KM
+from app.core.geo import haversine_km_expr
 from app.core.logging import get_logger
 from app.core.redis import get_redis
 from app.modules.drones.location_cache import DroneLocationCache
@@ -62,22 +61,6 @@ def _log_entry(state: str, **extra: str) -> dict[str, str]:
     return entry
 
 
-def _haversine_km(
-    lat: float,
-    lng: float,
-    lat_col: InstrumentedAttribute[float | None],
-    lng_col: InstrumentedAttribute[float | None],
-) -> ColumnElement[float]:
-    """Build a SQL expression for the great-circle distance, in kilometres, between the fixed point ``(lat, lng)`` and a row's
-    ``(lat_col, lng_col)`` coordinates."""
-    origin_lat = func.radians(lat)
-    row_lat = func.radians(lat_col)
-    d_lat = func.radians(lat_col - lat)
-    d_lng = func.radians(lng_col - lng)
-    a = func.power(func.sin(d_lat / 2), 2) + func.cos(origin_lat) * func.cos(row_lat) * func.power(func.sin(d_lng / 2), 2)
-    return 2 * EARTH_RADIUS_KM * func.asin(func.sqrt(a))
-
-
 class DroneService:
     """Persistence operations backing the drone lifecycle."""
 
@@ -103,7 +86,7 @@ class DroneService:
         The chosen row is locked ``FOR UPDATE``, and rows already locked by a concurrent assignment are skipped, so two
         simultaneous assignments can't both grab the same drone.
         """
-        distance = _haversine_km(lat, lng, Drone.lat, Drone.lng)
+        distance = haversine_km_expr(lat, lng, Drone.lat, Drone.lng)
         result = await self.db.execute(
             select(Drone)
             .where(

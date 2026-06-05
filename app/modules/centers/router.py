@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.core.logging import get_logger
 from app.dependencies import get_current_user, require_admin
-from app.modules.centers.schemas import CenterCreate, CenterRead, CenterUpdate
+from app.modules.centers.schemas import CenterCreate, CenterRead, CenterUpdate, NearestCenterRead
 from app.modules.centers.service import (
     CenterAlreadyExistsError,
     CenterNotFoundError,
@@ -66,6 +66,33 @@ async def list_centers(
     """List centers, optionally filtered by active state. Open to any authenticated user."""
     centers = await service.list_centers(is_active=is_active, limit=limit, offset=offset)
     return [CenterRead.model_validate(center) for center in centers]
+
+
+@router.get(
+    "/nearest",
+    response_model=NearestCenterRead,
+    dependencies=[Depends(get_current_user)],
+    summary="Find the nearest center to a point",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"description": "Missing or invalid bearer token"},
+        status.HTTP_404_NOT_FOUND: {"description": "No active center is available"},
+    },
+)
+async def get_nearest_center(
+    service: Annotated[CenterService, Depends(get_center_service)],
+    lat: Annotated[float, Query(ge=-90, le=90, description="Latitude of the point, in degrees.")],
+    lng: Annotated[float, Query(ge=-180, le=180, description="Longitude of the point, in degrees.")],
+) -> NearestCenterRead:
+    """Return the active center closest to ``(lat, lng)``, with the distance to it.
+
+    Used by drones to choose which center to fly back to. Only in-service centers are considered; a 404 is returned when none
+    exist. Open to any authenticated caller, like the other center reads.
+    """
+    try:
+        center = await service.get_nearest_center(lat=lat, lng=lng)
+    except CenterNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return NearestCenterRead.from_center(center, lat=lat, lng=lng)
 
 
 @router.get(

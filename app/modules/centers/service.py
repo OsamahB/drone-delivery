@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.geo import haversine_km_expr
 from app.modules.centers.models import Center
 
 
@@ -71,6 +72,25 @@ class CenterService:
         center = await self.db.get(Center, center_id)
         if center is None:
             raise CenterNotFoundError(f"Center {center_id} not found")
+        return center
+
+    async def get_nearest_center(self, *, lat: float, lng: float) -> Center:
+        """Return the active center closest to ``(lat, lng)`` by great-circle distance.
+
+        Only in-service (``is_active``) centers are considered: a drone heading home must never be routed to a retired one.
+        Ranking is done in the database via :func:`haversine_km_expr`, with ``name`` as a deterministic tie-breaker. Raises
+        :class:`CenterNotFoundError` when no active center exists.
+        """
+        distance = haversine_km_expr(lat, lng, Center.lat, Center.lng)
+        result = await self.db.execute(
+            select(Center)
+            .where(Center.is_active.is_(True))
+            .order_by(distance.asc(), Center.name.asc())
+            .limit(1)
+        )
+        center = result.scalar_one_or_none()
+        if center is None:
+            raise CenterNotFoundError("No active center is available")
         return center
 
     async def update_center(self, center_id: UUID, *, fields: dict[str, Any]) -> Center:

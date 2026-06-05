@@ -55,7 +55,6 @@ def upgrade() -> None:
                 "AVAILABLE",
                 "EN_ROUTE_TO_PICKUP",
                 "DELIVERING",
-                "RETURNING",
                 "MAINTENANCE",
                 "OUT_OF_SERVICE",
                 name="drone_statuses",

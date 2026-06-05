@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 import pytest
 from httpx import AsyncClient
 
+from app.core.geo import haversine_km
 from app.core.security import create_access_token
 from app.main import app
 from app.modules.centers.models import Center
@@ -66,6 +67,12 @@ class _FakeCenterService:
         if center is None:
             raise CenterNotFoundError(f"Center {center_id} not found")
         return center
+
+    async def get_nearest_center(self, *, lat: float, lng: float) -> Center:
+        active = [c for c in self.centers.values() if c.is_active]
+        if not active:
+            raise CenterNotFoundError("No active center is available")
+        return min(active, key=lambda c: (haversine_km(lat, lng, c.lat, c.lng), c.name))
 
     async def update_center(self, center_id: UUID, *, fields: dict[str, Any]) -> Center:
         center = await self.get_center(center_id)
@@ -260,6 +267,86 @@ async def test_get_center_rejects_anonymous_callers(client: AsyncClient) -> None
     response = await client.get(f"/api/v1/centers/{center.id}")
 
     assert response.status_code == 401
+
+
+# --- nearest --------------------------------------------------------------
+
+_JEDDAH = {"lat": 21.4858, "lng": 39.1925}
+
+
+async def test_nearest_center_returns_closest_active_with_distance(client: AsyncClient) -> None:
+    riyadh = _make_center(name="Riyadh Hub", **_RIYADH)
+    jeddah = _make_center(name="Jeddah Hub", **_JEDDAH)
+    service = _FakeCenterService([riyadh, jeddah])
+    _use_service(service)
+
+    # A point right by Jeddah should resolve to the Jeddah hub, not Riyadh.
+    response = await client.get(
+        "/api/v1/centers/nearest",
+        params={"lat": 21.5, "lng": 39.2},
+        headers=_headers(user_type="DRONE"),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == str(jeddah.id)
+    assert body["distance_km"] == pytest.approx(
+        haversine_km(21.5, 39.2, jeddah.lat, jeddah.lng)
+    )
+
+
+async def test_nearest_center_ignores_inactive_centers(client: AsyncClient) -> None:
+    retired_but_near = _make_center(name="Retired", lat=24.7, lng=46.7, is_active=False)
+    active_but_far = _make_center(name="Active", is_active=True, **_JEDDAH)
+    service = _FakeCenterService([retired_but_near, active_but_far])
+    _use_service(service)
+
+    response = await client.get(
+        "/api/v1/centers/nearest", params={"lat": 24.71, "lng": 46.67}, headers=_headers()
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(active_but_far.id)
+
+
+async def test_nearest_center_returns_404_when_no_active_center(client: AsyncClient) -> None:
+    service = _FakeCenterService([_make_center(is_active=False)])
+    _use_service(service)
+
+    response = await client.get(
+        "/api/v1/centers/nearest", params=_RIYADH, headers=_headers(user_type="DRONE")
+    )
+
+    assert response.status_code == 404
+
+
+async def test_nearest_center_rejects_anonymous_callers(client: AsyncClient) -> None:
+    service = _FakeCenterService([_make_center()])
+    _use_service(service)
+
+    response = await client.get("/api/v1/centers/nearest", params=_RIYADH)
+
+    assert response.status_code == 401
+
+
+async def test_nearest_center_requires_coordinates(client: AsyncClient) -> None:
+    service = _FakeCenterService([_make_center()])
+    _use_service(service)
+
+    response = await client.get("/api/v1/centers/nearest", headers=_headers())
+
+    assert response.status_code == 422
+
+
+async def test_nearest_center_rejects_invalid_coordinates(client: AsyncClient) -> None:
+    service = _FakeCenterService([_make_center()])
+    _use_service(service)
+
+    response = await client.get(
+        "/api/v1/centers/nearest", params={"lat": 91, "lng": 46.7}, headers=_headers()
+    )
+
+    assert response.status_code == 422
 
 
 # --- update ---------------------------------------------------------------

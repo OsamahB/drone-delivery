@@ -14,7 +14,6 @@ class DroneStatus(StrEnum):
     AVAILABLE = "AVAILABLE"  # idle at center, ready for any order
     EN_ROUTE_TO_PICKUP = "EN_ROUTE_TO_PICKUP"  # accepted an order, heading to grab it
     DELIVERING = "DELIVERING"  # carrying an order to the customer
-    RETURNING = "RETURNING"  # delivered, flying back to center
     MAINTENANCE = "MAINTENANCE"  # broken, needs fixing
     OUT_OF_SERVICE = "OUT_OF_SERVICE"  # decommissioned / unavailable
 
