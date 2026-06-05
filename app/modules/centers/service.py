@@ -15,16 +15,14 @@ from app.modules.centers.models import Center
 class CenterNotFoundError(Exception):
     """Raised when a center lookup matches no record.
 
-    A domain-level error the router maps to an HTTP 404 response, keeping the
-    service transport-agnostic.
+    A domain-level error the router maps to an HTTP 404 response, keeping the service transport-agnostic.
     """
 
 
 class CenterAlreadyExistsError(Exception):
     """Raised when creating or renaming a center to a ``name`` that's already taken.
 
-    Like :class:`CenterNotFoundError`, this is a domain-level error the router maps
-    to an HTTP 409 response.
+    Like :class:`CenterNotFoundError`, this is a domain-level error the router maps to an HTTP 409 response.
     """
 
 
@@ -34,13 +32,10 @@ class CenterService:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
-    async def create_center(
-        self, *, name: str, lat: float, lng: float, is_active: bool = True
-    ) -> Center:
+    async def create_center(self, *, name: str, lat: float, lng: float, is_active: bool = True) -> Center:
         """Register a new center.
 
-        ``name`` is unique; a clash raises :class:`CenterAlreadyExistsError` rather
-        than surfacing a raw DB error.
+        ``name`` is unique; a clash raises :class:`CenterAlreadyExistsError` rather than surfacing a raw DB error.
         """
         center = Center(name=name, lat=lat, lng=lng, is_active=is_active)
         self.db.add(center)
@@ -52,13 +47,10 @@ class CenterService:
         await self.db.refresh(center)
         return center
 
-    async def list_centers(
-        self, *, is_active: bool | None = None, limit: int = 50, offset: int = 0
-    ) -> Sequence[Center]:
+    async def list_centers(self, *, is_active: bool | None = None, limit: int = 50, offset: int = 0) -> Sequence[Center]:
         """Return centers ordered by name, optionally filtered by active state.
 
-        Results are bounded by ``limit``/``offset`` so the endpoint can never be made to
-        materialise an unbounded result set.
+        Results are bounded by ``limit``/``offset`` so the endpoint can never be made to materialise an unbounded result set.
         """
         query = select(Center).order_by(Center.name)
         if is_active is not None:
@@ -83,10 +75,7 @@ class CenterService:
         """
         distance = haversine_km_expr(lat, lng, Center.lat, Center.lng)
         result = await self.db.execute(
-            select(Center)
-            .where(Center.is_active.is_(True))
-            .order_by(distance.asc(), Center.name.asc())
-            .limit(1)
+            select(Center).where(Center.is_active.is_(True)).order_by(distance.asc(), Center.name.asc()).limit(1)
         )
         center = result.scalar_one_or_none()
         if center is None:
@@ -96,9 +85,8 @@ class CenterService:
     async def update_center(self, center_id: UUID, *, fields: dict[str, Any]) -> Center:
         """Apply a partial update to a center.
 
-        ``fields`` holds only the attributes the caller supplied. A rename that
-        collides with another center's ``name`` raises :class:`CenterAlreadyExistsError`;
-        an unknown ``center_id`` raises :class:`CenterNotFoundError`.
+        ``fields`` holds only the attributes the caller supplied. A rename that collides with another center's ``name`` raises
+        :class:`CenterAlreadyExistsError`; an unknown ``center_id`` raises :class:`CenterNotFoundError`.
         """
         center = await self.get_center(center_id)
         if not fields:

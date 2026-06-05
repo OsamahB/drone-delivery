@@ -11,8 +11,8 @@ from app.core.config import settings
 def create_access_token(subject: str, claims: dict[str, Any] | None = None) -> str:
     """Create a signed JWT for ``subject`` with the standard registered claims.
 
-    ``subject`` becomes the ``sub`` claim (typically the user id). Any extra
-    application claims (e.g. ``name``, ``type``) can be passed via ``claims``.
+    ``subject`` becomes the ``sub`` claim (typically the user id). Any extra application claims (e.g. ``name``, ``type``) can
+    be passed via ``claims``.
     """
     now = datetime.now(UTC)
     payload: dict[str, Any] = {
@@ -34,8 +34,8 @@ def create_access_token(subject: str, claims: dict[str, Any] | None = None) -> s
 def decode_access_token(token: str) -> dict[str, Any]:
     """Decode and validate a JWT, returning its claims.
 
-    Raises :class:`jwt.InvalidTokenError` (or a subclass) when the token is
-    missing required claims, expired, has a bad signature, or a wrong issuer.
+    Raises :class:`jwt.InvalidTokenError` (or a subclass) when the token is missing required claims, expired, has a bad
+    signature, or a wrong issuer.
     """
     return jwt.decode(
         token,

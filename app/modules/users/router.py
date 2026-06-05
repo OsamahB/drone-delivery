@@ -7,7 +7,10 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.security import create_access_token
 from app.dependencies import CurrentUserDep, require_admin
-from app.modules.users.schemas import CurrentUser, LoginRequest, Token, UserCreate, UserRead
+from app.modules.drones.schemas import DroneSnapshot
+from app.modules.drones.service import DroneService, get_drone_service
+from app.modules.users.models import UserType
+from app.modules.users.schemas import CurrentIdentity, LoginRequest, Token, UserCreate, UserRead
 from app.modules.users.service import (
     AuthenticationError,
     DroneAlreadyExistsError,
@@ -60,6 +63,7 @@ async def login(
             name=payload.name,
             type=payload.type,
             ip_address=ip_address,
+            serial_number=payload.serial_number,
         )
     except AuthenticationError as exc:
         logger.warning("Login failed for user %r of type %r from IP %r: %s", payload.name, payload.type, ip_address, str(exc))
@@ -79,10 +83,20 @@ async def login(
     )
 
 
-@router.get("/me", response_model=CurrentUser, summary="Inspect the current token's identity")
-async def read_me(current_user: CurrentUserDep) -> CurrentUser:
-    """Return the identity encoded in the supplied bearer token."""
-    return current_user
+@router.get("/me", response_model=CurrentIdentity, summary="Inspect the current token's identity")
+async def read_me(
+    current_user: CurrentUserDep,
+    drone_service: Annotated[DroneService, Depends(get_drone_service)],
+) -> CurrentIdentity:
+    """Return the identity encoded in the supplied bearer token.
+
+    For a drone caller the response also carries the drone's current snapshot (status, location and any in-flight order).
+    """
+    drone = None
+    if current_user.type is UserType.DRONE:
+        drone_row, job, order = await drone_service.get_drone_snapshot(current_user.id)
+        drone = DroneSnapshot.from_models(drone_row, job, order)
+    return CurrentIdentity(**current_user.model_dump(), drone=drone)
 
 
 @users_router.post(

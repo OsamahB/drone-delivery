@@ -40,8 +40,8 @@ class _FakeUserService:
         self.calls: list[dict[str, object]] = []
         self.created: list[User] = []
 
-    async def authenticate(self, *, name: str, type: UserType, ip_address: str) -> User:
-        self.calls.append({"name": name, "type": type, "ip_address": ip_address})
+    async def authenticate(self, *, name: str, type: UserType, ip_address: str, serial_number: str | None = None) -> User:
+        self.calls.append({"name": name, "type": type, "ip_address": ip_address, "serial_number": serial_number})
         if self.known_type is None or self.known_type != type:
             raise AuthenticationError("Unknown user or incorrect user type")
         return User(id=uuid4(), name=name, type=type, ip_address=ip_address)
@@ -115,9 +115,42 @@ async def test_login_rejects_unknown_user(client: AsyncClient) -> None:
 async def test_login_rejects_mismatched_type(client: AsyncClient) -> None:
     _use_service(_FakeUserService(known_type=UserType.ADMIN))
 
-    response = await client.post("/api/v1/auth/login", json={"name": "alice", "type": "DRONE"})
+    response = await client.post("/api/v1/auth/login", json={"name": "alice", "type": "DRONE", "serial_number": "DRN-0001"})
 
     assert response.status_code == 401
+
+
+async def test_login_drone_authenticates_with_serial_number(client: AsyncClient) -> None:
+    service = _FakeUserService(known_type=UserType.DRONE)
+    _use_service(service)
+
+    response = await client.post("/api/v1/auth/login", json={"name": "dronebot", "type": "DRONE", "serial_number": "DRN-0001"})
+
+    assert response.status_code == 200
+    claims = decode_access_token(response.json()["access_token"])
+    assert claims["type"] == "DRONE"
+    # The serial number is forwarded to the service as the drone's whitelist credential.
+    assert service.calls[-1]["serial_number"] == "DRN-0001"
+
+
+async def test_login_drone_requires_serial_number(client: AsyncClient) -> None:
+    service = _FakeUserService(known_type=UserType.DRONE)
+    _use_service(service)
+
+    response = await client.post("/api/v1/auth/login", json={"name": "dronebot", "type": "DRONE"})
+
+    assert response.status_code == 422
+    assert service.calls == []
+
+
+async def test_login_rejects_serial_number_for_non_drone(client: AsyncClient) -> None:
+    service = _FakeUserService()
+    _use_service(service)
+
+    response = await client.post("/api/v1/auth/login", json={"name": "alice", "type": "ADMIN", "serial_number": "DRN-0001"})
+
+    assert response.status_code == 422
+    assert service.calls == []
 
 
 # --------------------------------------------------------------------------- #
@@ -145,7 +178,7 @@ async def test_me_returns_identity_for_valid_token(client: AsyncClient) -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert body == {"id": str(user_id), "name": "alice", "type": "ADMIN"}
+    assert body == {"id": str(user_id), "name": "alice", "type": "ADMIN", "drone": None}
 
 
 # --------------------------------------------------------------------------- #
@@ -352,9 +385,7 @@ async def test_create_user_duplicate_drone_name_maps_to_user_exists() -> None:
     service = UserService(session)
 
     with pytest.raises(UserAlreadyExistsError):
-        await service.create_user(
-            name="carol", ip_address="203.0.113.7", type=UserType.DRONE, serial_number="DRN-0001"
-        )
+        await service.create_user(name="carol", ip_address="203.0.113.7", type=UserType.DRONE, serial_number="DRN-0001")
     assert session.rolled_back is True
 
 
@@ -373,9 +404,7 @@ async def test_create_user_duplicate_serial_maps_to_drone_exists() -> None:
     service = UserService(session)
 
     with pytest.raises(DroneAlreadyExistsError):
-        await service.create_user(
-            name="carol", ip_address="203.0.113.7", type=UserType.DRONE, serial_number="DRN-0001"
-        )
+        await service.create_user(name="carol", ip_address="203.0.113.7", type=UserType.DRONE, serial_number="DRN-0001")
     assert session.rolled_back is True
 
 
@@ -383,10 +412,72 @@ async def test_create_user_drone_success_commits() -> None:
     session = _FakeSession()
     service = UserService(session)
 
-    user = await service.create_user(
-        name="carol", ip_address="203.0.113.7", type=UserType.DRONE, serial_number="DRN-0001"
-    )
+    user = await service.create_user(name="carol", ip_address="203.0.113.7", type=UserType.DRONE, serial_number="DRN-0001")
 
     assert user.name == "carol"
     assert session.committed is True
     assert session.rolled_back is False
+
+
+# --- UserService.authenticate against a statement-capturing session --------
+
+
+class _FakeResult:
+    """Stand-in for an SQLAlchemy ``Result`` returning a preset row."""
+
+    def __init__(self, value: User | None) -> None:
+        self._value = value
+
+    def scalar_one_or_none(self) -> User | None:
+        return self._value
+
+
+class _CapturingSession:
+    """AsyncSession stand-in that records the statement and returns a canned row."""
+
+    def __init__(self, *, result: User | None) -> None:
+        self.result = result
+        self.statements: list[object] = []
+
+    async def execute(self, statement: object) -> _FakeResult:
+        self.statements.append(statement)
+        return _FakeResult(self.result)
+
+
+async def test_authenticate_drone_whitelists_on_serial_not_ip() -> None:
+    user = User(id=uuid4(), name="dronebot", type=UserType.DRONE, ip_address="203.0.113.7")
+    session = _CapturingSession(result=user)
+    service = UserService(session)
+
+    result = await service.authenticate(
+        name="dronebot", type=UserType.DRONE, ip_address="198.51.100.9", serial_number="DRN-0001"
+    )
+
+    assert result is user
+    compiled = session.statements[-1].compile()
+    # Drone auth joins the drones table and whitelists by serial number...
+    assert "drones" in str(compiled).lower()
+    assert "DRN-0001" in compiled.params.values()
+    # ...and the caller's IP is *not* part of the match.
+    assert "198.51.100.9" not in compiled.params.values()
+
+
+async def test_authenticate_drone_rejects_unknown_serial() -> None:
+    session = _CapturingSession(result=None)
+    service = UserService(session)
+
+    with pytest.raises(AuthenticationError):
+        await service.authenticate(name="dronebot", type=UserType.DRONE, ip_address="203.0.113.7", serial_number="DRN-9999")
+
+
+async def test_authenticate_non_drone_whitelists_on_ip() -> None:
+    user = User(id=uuid4(), name="alice", type=UserType.ADMIN, ip_address="203.0.113.7")
+    session = _CapturingSession(result=user)
+    service = UserService(session)
+
+    result = await service.authenticate(name="alice", type=UserType.ADMIN, ip_address="203.0.113.7")
+
+    assert result is user
+    compiled = session.statements[-1].compile()
+    assert "drones" not in str(compiled).lower()
+    assert "203.0.113.7" in compiled.params.values()

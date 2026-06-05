@@ -4,6 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.modules.drones.schemas import DroneSnapshot
 from app.modules.users.models import UserType
 
 
@@ -12,6 +13,25 @@ class LoginRequest(BaseModel):
 
     name: str = Field(min_length=1, max_length=128, examples=["alice"])
     type: UserType = Field(examples=["ADMIN"])
+    serial_number: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        examples=["DRN-0001"],
+        description=(
+            "Hardware serial of the drone. Required when ``type`` is ``DRONE`` and rejected otherwise; "
+            "for a drone it replaces the IP allow-list as the whitelisted credential."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_serial_number(self) -> "LoginRequest":
+        """Tie ``serial_number`` to the user ``type`` (mirrors :class:`UserCreate`)."""
+        if self.type is UserType.DRONE and self.serial_number is None:
+            raise ValueError("serial_number is required when type is DRONE")
+        if self.type is not UserType.DRONE and self.serial_number is not None:
+            raise ValueError("serial_number is only allowed when type is DRONE")
+        return self
 
 
 class UserCreate(BaseModel):
@@ -78,3 +98,11 @@ class CurrentUser(BaseModel):
     id: UUID
     name: str
     type: UserType
+
+
+class CurrentIdentity(CurrentUser):
+    """The current token's identity, plus the drone snapshot when the caller is a drone."""
+
+    drone: DroneSnapshot | None = Field(
+        default=None, description="The caller's drone and its in-flight order; present only when ``type`` is ``DRONE``."
+    )

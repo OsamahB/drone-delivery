@@ -19,11 +19,10 @@ test-local:
 	poetry run pytest
 
 lint:
-	poetry run ruff check .
 	poetry run mypy app
 
 format:
-	poetry run pre-commit run
+	poetry run pre-commit run --all-files
 
 # Usage: make migration m="add something"
 migration:
@@ -34,3 +33,13 @@ migrate:
 
 shell:
 	docker compose exec api sh
+
+demo-seed:
+	poetry run python -m demo.seed
+
+demo-start:
+	poetry run python -m demo.serve
+
+demo-stop:
+	pkill -f "demo.serve" || true
+

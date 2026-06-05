@@ -38,21 +38,36 @@ class UserService:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
-    async def authenticate(self, *, name: str, type: UserType, ip_address: str) -> User:
+    async def authenticate(self, *, name: str, type: UserType, ip_address: str, serial_number: str | None = None) -> User:
         """Look up an already-provisioned user for login.
 
-        Users are created out-of-band by an admin, so a login is accepted only when ``name``, ``type`` and the caller's
-        ``ip_address`` all match an existing record; any mismatch raises :class:`AuthenticationError`.
+        Users are created out-of-band by an admin, so a login is accepted only when ``name`` and ``type`` match an
+        existing record alongside a per-type allow-list credential:
+
+        * a ``DRONE`` is whitelisted by its hardware ``serial_number`` (joined from its backing :class:`Drone` row),
+          which stands in for the IP check since a drone may roam between networks;
+        * every other user is whitelisted by the caller's ``ip_address``.
+
+        Any mismatch raises :class:`AuthenticationError`.
         """
-        user = (
-            await self.db.execute(
-                select(User).where(
+        if type is UserType.DRONE:
+            stmt = (
+                select(User)
+                .join(Drone, Drone.user_id == User.id)
+                .where(
                     User.name == name,
                     User.type == type,
-                    User.ip_address == ip_address,
+                    Drone.serial_number == serial_number,
                 )
             )
-        ).scalar_one_or_none()
+        else:
+            stmt = select(User).where(
+                User.name == name,
+                User.type == type,
+                User.ip_address == ip_address,
+            )
+
+        user = (await self.db.execute(stmt)).scalar_one_or_none()
 
         if user is None:
             raise AuthenticationError("Unknown user or incorrect user type")
@@ -81,9 +96,7 @@ class UserService:
                 await self.db.commit()
             except IntegrityError as exc:
                 await self.db.rollback()
-                raise DroneAlreadyExistsError(
-                    f"A drone with serial number {serial_number!r} already exists"
-                ) from exc
+                raise DroneAlreadyExistsError(f"A drone with serial number {serial_number!r} already exists") from exc
         else:
             await self.db.commit()
 

@@ -10,11 +10,7 @@ from app.core.geo import haversine_km
 from app.core.security import create_access_token
 from app.main import app
 from app.modules.centers.models import Center
-from app.modules.centers.service import (
-    CenterAlreadyExistsError,
-    CenterNotFoundError,
-    get_center_service,
-)
+from app.modules.centers.service import CenterAlreadyExistsError, CenterNotFoundError, get_center_service
 
 _RIYADH = {"lat": 24.7136, "lng": 46.6753}
 
@@ -38,27 +34,19 @@ def _make_center(**overrides: Any) -> Center:
 class _FakeCenterService:
     """Stand-in for CenterService that keeps centers in memory instead of hitting a DB."""
 
-    def __init__(
-        self, centers: list[Center] | None = None, *, taken_names: set[str] | None = None
-    ) -> None:
+    def __init__(self, centers: list[Center] | None = None, *, taken_names: set[str] | None = None) -> None:
         self.centers: dict[UUID, Center] = {c.id: c for c in (centers or [])}
         self.taken_names = taken_names or set()
 
-    async def create_center(
-        self, *, name: str, lat: float, lng: float, is_active: bool = True
-    ) -> Center:
+    async def create_center(self, *, name: str, lat: float, lng: float, is_active: bool = True) -> Center:
         if name in self.taken_names:
             raise CenterAlreadyExistsError(f"A center named {name!r} already exists")
         center = _make_center(name=name, lat=lat, lng=lng, is_active=is_active)
         self.centers[center.id] = center
         return center
 
-    async def list_centers(
-        self, *, is_active: bool | None = None, limit: int = 50, offset: int = 0
-    ) -> list[Center]:
-        centers = [
-            c for c in self.centers.values() if is_active is None or c.is_active == is_active
-        ]
+    async def list_centers(self, *, is_active: bool | None = None, limit: int = 50, offset: int = 0) -> list[Center]:
+        centers = [c for c in self.centers.values() if is_active is None or c.is_active == is_active]
         centers.sort(key=lambda c: c.name)
         return centers[offset : offset + limit]
 
@@ -142,9 +130,7 @@ async def test_create_center_forbids_non_admins(client: AsyncClient, user_type: 
     service = _FakeCenterService()
     _use_service(service)
 
-    response = await client.post(
-        "/api/v1/centers", json=_payload(), headers=_headers(user_type=user_type)
-    )
+    response = await client.post("/api/v1/centers", json=_payload(), headers=_headers(user_type=user_type))
 
     assert response.status_code == 403
     assert service.centers == {}
@@ -290,9 +276,7 @@ async def test_nearest_center_returns_closest_active_with_distance(client: Async
     assert response.status_code == 200
     body = response.json()
     assert body["id"] == str(jeddah.id)
-    assert body["distance_km"] == pytest.approx(
-        haversine_km(21.5, 39.2, jeddah.lat, jeddah.lng)
-    )
+    assert body["distance_km"] == pytest.approx(haversine_km(21.5, 39.2, jeddah.lat, jeddah.lng))
 
 
 async def test_nearest_center_ignores_inactive_centers(client: AsyncClient) -> None:
@@ -301,9 +285,7 @@ async def test_nearest_center_ignores_inactive_centers(client: AsyncClient) -> N
     service = _FakeCenterService([retired_but_near, active_but_far])
     _use_service(service)
 
-    response = await client.get(
-        "/api/v1/centers/nearest", params={"lat": 24.71, "lng": 46.67}, headers=_headers()
-    )
+    response = await client.get("/api/v1/centers/nearest", params={"lat": 24.71, "lng": 46.67}, headers=_headers())
 
     assert response.status_code == 200
     assert response.json()["id"] == str(active_but_far.id)
@@ -313,9 +295,7 @@ async def test_nearest_center_returns_404_when_no_active_center(client: AsyncCli
     service = _FakeCenterService([_make_center(is_active=False)])
     _use_service(service)
 
-    response = await client.get(
-        "/api/v1/centers/nearest", params=_RIYADH, headers=_headers(user_type="DRONE")
-    )
+    response = await client.get("/api/v1/centers/nearest", params=_RIYADH, headers=_headers(user_type="DRONE"))
 
     assert response.status_code == 404
 
@@ -342,9 +322,7 @@ async def test_nearest_center_rejects_invalid_coordinates(client: AsyncClient) -
     service = _FakeCenterService([_make_center()])
     _use_service(service)
 
-    response = await client.get(
-        "/api/v1/centers/nearest", params={"lat": 91, "lng": 46.7}, headers=_headers()
-    )
+    response = await client.get("/api/v1/centers/nearest", params={"lat": 91, "lng": 46.7}, headers=_headers())
 
     assert response.status_code == 422
 
@@ -391,9 +369,7 @@ async def test_update_center_unknown_id_returns_404(client: AsyncClient) -> None
     service = _FakeCenterService()
     _use_service(service)
 
-    response = await client.patch(
-        f"/api/v1/centers/{uuid4()}", json={"name": "New"}, headers=_headers()
-    )
+    response = await client.patch(f"/api/v1/centers/{uuid4()}", json={"name": "New"}, headers=_headers())
 
     assert response.status_code == 404
 
@@ -414,9 +390,7 @@ async def test_update_center_rejects_all_null_body(client: AsyncClient) -> None:
     service = _FakeCenterService([center])
     _use_service(service)
 
-    response = await client.patch(
-        f"/api/v1/centers/{center.id}", json={"name": None}, headers=_headers()
-    )
+    response = await client.patch(f"/api/v1/centers/{center.id}", json={"name": None}, headers=_headers())
 
     assert response.status_code == 422
     assert service.centers[center.id].name == "Old"
@@ -427,9 +401,7 @@ async def test_update_center_rejects_duplicate_name(client: AsyncClient) -> None
     service = _FakeCenterService([center], taken_names={"Jeddah Hub"})
     _use_service(service)
 
-    response = await client.patch(
-        f"/api/v1/centers/{center.id}", json={"name": "Jeddah Hub"}, headers=_headers()
-    )
+    response = await client.patch(f"/api/v1/centers/{center.id}", json={"name": "Jeddah Hub"}, headers=_headers())
 
     assert response.status_code == 409
 
@@ -439,8 +411,6 @@ async def test_update_center_rejects_invalid_coordinates(client: AsyncClient) ->
     service = _FakeCenterService([center])
     _use_service(service)
 
-    response = await client.patch(
-        f"/api/v1/centers/{center.id}", json={"lat": 91}, headers=_headers()
-    )
+    response = await client.patch(f"/api/v1/centers/{center.id}", json={"lat": 91}, headers=_headers())
 
     assert response.status_code == 422

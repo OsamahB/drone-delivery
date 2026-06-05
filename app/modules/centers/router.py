@@ -6,12 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.core.logging import get_logger
 from app.dependencies import get_current_user, require_admin
 from app.modules.centers.schemas import CenterCreate, CenterRead, CenterUpdate, NearestCenterRead
-from app.modules.centers.service import (
-    CenterAlreadyExistsError,
-    CenterNotFoundError,
-    CenterService,
-    get_center_service,
-)
+from app.modules.centers.service import CenterAlreadyExistsError, CenterNotFoundError, CenterService, get_center_service
 
 router = APIRouter(prefix="/centers", tags=["centers"])
 
@@ -63,7 +58,10 @@ async def list_centers(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[CenterRead]:
-    """List centers, optionally filtered by active state. Open to any authenticated user."""
+    """List centers, optionally filtered by active state.
+
+    Open to any authenticated user.
+    """
     centers = await service.list_centers(is_active=is_active, limit=limit, offset=offset)
     return [CenterRead.model_validate(center) for center in centers]
 
@@ -109,7 +107,10 @@ async def get_center(
     center_id: UUID,
     service: Annotated[CenterService, Depends(get_center_service)],
 ) -> CenterRead:
-    """Fetch a single center by its id. Open to any authenticated caller."""
+    """Fetch a single center by its id.
+
+    Open to any authenticated caller.
+    """
     try:
         center = await service.get_center(center_id)
     except CenterNotFoundError as exc:
@@ -134,7 +135,10 @@ async def update_center(
     payload: CenterUpdate,
     service: Annotated[CenterService, Depends(get_center_service)],
 ) -> CenterRead:
-    """Apply a partial update to a center. Restricted to admins via ``require_admin``."""
+    """Apply a partial update to a center.
+
+    Restricted to admins via ``require_admin``.
+    """
     # Only the fields the caller actually supplied are forwarded; explicit nulls are
     # dropped so a not-null column is never cleared by a partial update.
     fields = payload.model_dump(exclude_unset=True, exclude_none=True)

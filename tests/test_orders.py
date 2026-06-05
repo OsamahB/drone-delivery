@@ -207,15 +207,30 @@ async def test_create_order_rejects_anonymous_callers(client: AsyncClient) -> No
     assert service.created == []
 
 
-@pytest.mark.parametrize("user_type", ["ADMIN", "DRONE"])
-async def test_create_order_forbids_non_end_users(client: AsyncClient, user_type: str) -> None:
+async def test_create_order_allows_admins(client: AsyncClient) -> None:
+    service = _FakeOrderService()
+    _use_service(service)
+    admin_id = uuid4()
+
+    response = await client.post(
+        "/api/v1/orders",
+        json=_payload(),
+        headers=_headers(user_type="ADMIN", user_id=admin_id),
+    )
+
+    assert response.status_code == 201
+    # The owner is taken from the token, so the admin owns the order they submit.
+    assert [o.user_id for o in service.created] == [admin_id]
+
+
+async def test_create_order_forbids_drones(client: AsyncClient) -> None:
     service = _FakeOrderService()
     _use_service(service)
 
     response = await client.post(
         "/api/v1/orders",
         json=_payload(),
-        headers=_headers(user_type=user_type),
+        headers=_headers(user_type="DRONE"),
     )
 
     assert response.status_code == 403
