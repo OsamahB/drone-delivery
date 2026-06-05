@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
+import redis.asyncio as redis
 from fastapi import BackgroundTasks, Depends
 from sqlalchemy import ColumnElement, func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +15,8 @@ from app.core.config import get_settings
 from app.core.database import SessionLocal, get_db
 from app.core.geo import EARTH_RADIUS_KM
 from app.core.logging import get_logger
+from app.core.redis import get_redis
+from app.modules.drones.location_cache import DroneLocationCache
 from app.modules.drones.models import Drone, DroneStatus
 from app.modules.jobs.models import Job, JobStatus
 from app.modules.orders.models import Order, OrderStatus
@@ -78,8 +81,18 @@ def _haversine_km(
 class DroneService:
     """Persistence operations backing the drone lifecycle."""
 
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(self, db: AsyncSession, redis_client: redis.Redis | None = None) -> None:
         self.db = db
+        # Only the heartbeat path needs Redis; background/internal constructions that
+        self._location_cache = DroneLocationCache(redis_client) if redis_client is not None else None
+
+    async def _persist_cached_location(self, drone: Drone) -> None:
+        """Refresh a drone's row position from the heartbeat cache before it's committed."""
+        if self._location_cache is None:
+            return
+        cached = await self._location_cache.get(drone.id)
+        if cached is not None:
+            drone.lat, drone.lng = cached
 
     async def _get_nearest_available_drone(self, lat: float, lng: float) -> Drone | None:
         """Find the nearest available drone to the given location, if any.
@@ -352,6 +365,9 @@ class DroneService:
         order.status_logs.append(_log_entry(order_status.value))
         drone.status = DroneStatus.AVAILABLE
         drone.available_at = datetime.now(UTC)
+        # Persist the true (cached) position as the drone returns to the pool, so the
+        # nearest-drone search ranks it from where it actually finished
+        await self._persist_cached_location(drone)
         await self.db.commit()
         return job, order
 
@@ -447,6 +463,10 @@ class DroneService:
         admin (:meth:`admin_update_drone`) paths; see :meth:`mark_broken` for the full
         behaviour. ``drone`` must already be locked ``FOR UPDATE`` by the caller.
         """
+        # A handoff is dispatched to the drone's *current* position, which lives in the
+        # heartbeat cache until it's flushed; refresh the row from it so a rescue job is
+        # sent to where the goods actually are rather than the stale last-flushed point.
+        await self._persist_cached_location(drone)
         job = await self._get_active_job(drone.id, (JobStatus.ASSIGNED, JobStatus.PICKED_UP), lock=True)
 
         reassign_job_id: UUID | None = None
@@ -516,16 +536,19 @@ class DroneService:
     async def update_location(self, user_id: UUID, *, lat: float, lng: float) -> tuple[Drone, Job | None, Order | None]:
         """Record a drone's position (heartbeat) and return a status snapshot.
 
-        The snapshot carries the drone plus its in-flight job/order (if any) so the caller can report what the drone is
-        currently working without a second request.
+        The position is written to the Redis location cache rather than the database: a
+        heartbeat would otherwise be a row ``UPDATE`` + commit on every beat, so caching
+        it spares Postgres that churn. A background sweeper later persists the last-known
+        position once the drone falls quiet (see :mod:`app.modules.drones.location_cache`).
         """
-        # TODO: use redis to implement a more real-time heartbeat channel, instead of polling the DB on each update.
-        drone = await self._get_drone_for_user(user_id, lock=True)
-        drone.lat = lat
-        drone.lng = lng
-        await self.db.commit()
+        if self._location_cache is None:  # pragma: no cover - guarded by the DI wiring
+            raise RuntimeError("DroneService needs a Redis client to record heartbeats")
+        drone = await self._get_drone_for_user(user_id)
+        await self._location_cache.record(drone.id, lat=lat, lng=lng)
         job = await self._get_active_job(drone.id, (JobStatus.ASSIGNED, JobStatus.PICKED_UP))
         order = await self.db.get(Order, job.order_id) if job is not None else None
+        drone.lat = lat
+        drone.lng = lng
         return drone, job, order
 
     async def _reassign_job(self, job_id: UUID) -> None:
@@ -539,6 +562,9 @@ class DroneService:
                 logger.error("Failed to reassign handoff job %r: %s", str(job_id), str(e), exc_info=True)
 
 
-async def get_drone_service(db: Annotated[AsyncSession, Depends(get_db)]) -> DroneService:
+async def get_drone_service(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+) -> DroneService:
     """FastAPI dependency providing a request-scoped :class:`DroneService`."""
-    return DroneService(db)
+    return DroneService(db, redis_client)

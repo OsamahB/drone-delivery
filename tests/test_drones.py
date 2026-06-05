@@ -672,17 +672,22 @@ async def test_get_assigned_order_raises_when_none() -> None:
         await service.get_assigned_order(uuid4())
 
 
-async def test_update_location_records_position() -> None:
+async def test_update_location_caches_position_without_db_write() -> None:
     service, db = _svc()
     drone = _drone(lat=None, lng=None)
     service._get_drone_for_user = AsyncMock(return_value=drone)
     service._get_active_job = AsyncMock(return_value=None)
+    cache = AsyncMock()
+    service._location_cache = cache
 
-    _d, job, order = await service.update_location(uuid4(), lat=10.0, lng=20.0)
+    returned, job, order = await service.update_location(uuid4(), lat=10.0, lng=20.0)
 
-    assert drone.lat == 10.0 and drone.lng == 20.0
+    # The position goes to the Redis cache, not the database — no row UPDATE/commit.
+    cache.record.assert_awaited_once_with(drone.id, lat=10.0, lng=20.0)
+    db.commit.assert_not_called()
+    # The cached position is overlaid on the returned snapshot for the response.
+    assert returned.lat == 10.0 and returned.lng == 20.0
     assert job is None and order is None
-    db.commit.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
-from collections.abc import Iterator, Sequence
+import json
+from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -120,6 +121,14 @@ class _FakeOrderService:
         if self.error is not None:
             raise self.error
         return self.orders[0], self.drone, self.eta_seconds
+
+    async def iter_order_tracking(
+        self, order_id: UUID, *, requester_id: UUID, is_admin: bool = False
+    ) -> AsyncIterator[tuple[Order, Drone | None, float | None]]:
+        self.calls.append(("iter_order_tracking", order_id, requester_id))
+        self.is_admin_seen = is_admin
+        # Emit a single snapshot then stop, so the stream is finite under test.
+        yield self.orders[0], self.drone, self.eta_seconds
 
     async def withdraw_order(self, order_id: UUID, *, requester_id: UUID, is_admin: bool = False) -> Order:
         self.calls.append(("withdraw_order", order_id, requester_id))
@@ -344,6 +353,44 @@ async def test_get_order_404_when_not_visible(client: AsyncClient) -> None:
     response = await client.get(f"/api/v1/orders/{uuid4()}", headers=_headers())
 
     assert response.status_code == 404
+
+
+async def test_track_order_streams_location_as_sse(client: AsyncClient) -> None:
+    order = _make_order(status=OrderStatus.PICKED_UP)
+    drone = _make_drone(lat=23.0, lng=43.0)
+    service = _FakeOrderService(orders=[order], drone=drone, eta_seconds=4200.0)
+    _use_service(service)
+
+    response = await client.get(f"/api/v1/orders/{order.id}/track", headers=_headers())
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    # The body is one or more SSE frames; each data line is an OrderTrackingEvent.
+    frames = [line for line in response.text.splitlines() if line.startswith("data:")]
+    assert frames, "expected at least one SSE data frame"
+    payload = json.loads(frames[0].removeprefix("data:").strip())
+    assert payload["order_id"] == str(order.id)
+    assert payload["current_location"] == {"lat": 23.0, "lng": 43.0}
+    assert payload["eta_seconds"] == 4200.0
+    # Visibility is resolved up front (get_order) before the stream is opened.
+    assert service.calls[0][0] == "get_order"
+    assert ("iter_order_tracking", order.id, service.calls[1][2]) in service.calls
+
+
+async def test_track_order_404_when_not_visible(client: AsyncClient) -> None:
+    _use_service(_FakeOrderService(error=OrderNotFoundError("nope")))
+
+    response = await client.get(f"/api/v1/orders/{uuid4()}/track", headers=_headers())
+
+    assert response.status_code == 404
+
+
+async def test_track_order_rejects_anonymous_callers(client: AsyncClient) -> None:
+    _use_service(_FakeOrderService(orders=[_make_order()]))
+
+    response = await client.get(f"/api/v1/orders/{uuid4()}/track")
+
+    assert response.status_code == 401
 
 
 async def test_withdraw_order_cancels_and_returns_record(client: AsyncClient) -> None:
@@ -687,3 +734,41 @@ async def test_update_order_rejects_terminal_orders(status: OrderStatus) -> None
         await service.update_order(order.id, requester_id=uuid4(), dropoff_lat=1.0, dropoff_lng=2.0)
 
     db.commit.assert_not_awaited()
+
+
+@patch("app.modules.orders.service.DroneLocationCache")
+@patch("app.modules.orders.service.redis.Redis")
+@patch("app.modules.orders.service.SessionLocal")
+async def test_iter_order_tracking_overlays_cache_then_stops_when_terminal(
+    session_local: MagicMock, redis_cls: MagicMock, cache_cls: MagicMock
+) -> None:
+    # Each tick opens its own session; the generator never uses the request session.
+    session_cm = MagicMock()
+    session_cm.__aenter__ = AsyncMock(return_value=AsyncMock())
+    session_cm.__aexit__ = AsyncMock(return_value=False)
+    session_local.return_value = session_cm
+    # The generator owns its Redis client and the cache it reads positions through.
+    fake_client = AsyncMock()
+    redis_cls.return_value = fake_client
+    cache_cls.return_value.get = AsyncMock(return_value=(11.0, 22.0))
+
+    # A terminal order yields a single snapshot then ends the stream (no sleep).
+    order = _order_mock(OrderStatus.DELIVERED)
+    drone = _drone_mock(lat=1.0, lng=2.0)
+    service, _db = _svc()
+
+    snapshots = []
+    with (
+        patch.object(OrderService, "_get_visible_order", AsyncMock(return_value=order)),
+        patch.object(OrderService, "_active_drone_for_order", AsyncMock(return_value=drone)),
+    ):
+        async for snapshot in service.iter_order_tracking(order.id, requester_id=order.user_id):
+            snapshots.append(snapshot)
+
+    assert len(snapshots) == 1
+    snap_order, snap_drone, _eta = snapshots[0]
+    assert snap_order is order
+    # The live position from Redis is overlaid on the drone for the snapshot.
+    assert (snap_drone.lat, snap_drone.lng) == (11.0, 22.0)
+    # The Redis client the stream owns is closed when it ends.
+    fake_client.aclose.assert_awaited_once()

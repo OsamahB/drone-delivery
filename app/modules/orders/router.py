@@ -1,7 +1,9 @@
+from collections.abc import AsyncIterator
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
 
 from app.core.logging import get_logger
 from app.dependencies import require_admin, require_end_user, require_end_user_or_admin
@@ -11,6 +13,7 @@ from app.modules.orders.schemas import (
     OrderCreate,
     OrderDetail,
     OrderRead,
+    OrderTrackingEvent,
     OrderUpdate,
 )
 from app.modules.orders.service import (
@@ -149,6 +152,50 @@ async def get_order(
         else None
     )
     return OrderDetail.from_model(order, current_location=location, eta_seconds=eta_seconds)
+
+
+@router.get(
+    "/{order_id}/track",
+    summary="Stream the assigned drone's live location (SSE)",
+    response_class=StreamingResponse,
+    responses={
+        **_READER_AUTH_RESPONSES,
+        status.HTTP_200_OK: {
+            "description": "Server-sent events; each event's data is an OrderTrackingEvent JSON payload.",
+            "content": {"text/event-stream": {}},
+        },
+        status.HTTP_404_NOT_FOUND: {"description": "No such order"},
+    },
+)
+async def track_order(
+    order_id: UUID,
+    current_user: CurrentEndUserOrAdmin,
+    service: OrderServiceDep,
+) -> StreamingResponse:
+    """Stream the live position of the drone assigned to an order as Server-Sent Events."""
+    is_admin = current_user.type is UserType.ADMIN
+    try:
+        await service.get_order(order_id, requester_id=current_user.id, is_admin=is_admin)
+    except OrderError as exc:
+        raise _as_http(exc) from exc
+
+    async def event_stream() -> AsyncIterator[str]:
+        async for order, drone, eta_seconds in service.iter_order_tracking(
+            order_id, requester_id=current_user.id, is_admin=is_admin
+        ):
+            location = (
+                GeoPoint(lat=drone.lat, lng=drone.lng)
+                if drone is not None and drone.lat is not None and drone.lng is not None
+                else None
+            )
+            event = OrderTrackingEvent.from_models(order, current_location=location, eta_seconds=eta_seconds)
+            yield f"data: {event.model_dump_json()}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.delete(

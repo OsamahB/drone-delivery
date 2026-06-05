@@ -1,8 +1,11 @@
-from collections.abc import Sequence
+import asyncio
+import time
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
+import redis.asyncio as redis
 from fastapi import BackgroundTasks, Depends
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +14,8 @@ from app.core.config import get_settings
 from app.core.database import SessionLocal, get_db
 from app.core.geo import haversine_km
 from app.core.logging import get_logger
+from app.core.redis import get_redis, redis_pool
+from app.modules.drones.location_cache import DroneLocationCache
 from app.modules.drones.models import Drone, DroneStatus
 from app.modules.jobs.models import Job, JobStatus
 from app.modules.orders.models import Order, OrderStatus
@@ -61,8 +66,26 @@ _LIVE_JOB_STATUSES = (JobStatus.PENDING, JobStatus.ASSIGNED, JobStatus.PICKED_UP
 class OrderService:
     """Persistence operations backing the order lifecycle."""
 
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(self, db: AsyncSession, redis_client: redis.Redis | None = None) -> None:
         self.db = db
+        # A drone's position lives in the Redis heartbeat cache between flushes, so reads
+        # that report a live location overlay it on the (possibly stale) row. Paths that
+        # never report a location can omit the client (the overlay then no-ops).
+        self._location_cache = DroneLocationCache(redis_client) if redis_client is not None else None
+
+    async def _overlay_cached_location(self, drone: Drone | None) -> None:
+        """Overlay a drone's live cached position onto its row, for the response only.
+
+        The drone row lags reality while the drone is in flight (heartbeats are cached in Redis and only flushed once it falls
+        quiet), so any read that reports a live location refreshes it from the cache, falling back to the persisted row when
+        nothing is cached. The session is never committed, so the row itself is left untouched; a no-op when no Redis client is
+        wired in.
+        """
+        if drone is None or self._location_cache is None:
+            return
+        cached = await self._location_cache.get(drone.id)
+        if cached is not None:
+            drone.lat, drone.lng = cached
 
     async def _post_create(self, job_id: UUID) -> None:
         """Background task to run after creating a job, which attempts to assign a drone."""
@@ -188,10 +211,55 @@ class OrderService:
         """Return an order plus its live location and ETA, enforcing ownership.
 
         Raises :class:`OrderNotFoundError` if the order doesn't exist or isn't the caller's (for non-admins).
+
+        The drone's live heartbeat position is overlaid on its row so the reported location and ETA reflect where the drone is
+        *now*, not what it last flushed to the database.
         """
         order = await self._get_visible_order(order_id, requester_id=requester_id, is_admin=is_admin)
         drone = await self._active_drone_for_order(order.id)
+        await self._overlay_cached_location(drone)
         return order, drone, self._estimate_eta_seconds(order, drone)
+
+    async def iter_order_tracking(
+        self, order_id: UUID, *, requester_id: UUID, is_admin: bool = False
+    ) -> AsyncIterator[tuple[Order, Drone | None, float | None]]:
+        """Yield a live ``(order, drone, eta_seconds)`` snapshot on a fixed interval.
+
+        Drives the order-tracking stream until the order reaches a terminal state (or the ``ORDER_TRACK_MAX_SECONDS`` lifetime
+        cap), then stops. The drone's position is read live from the Redis heartbeat cache and overlaid on the drone row
+        (falling back to its last persisted position), so each snapshot — and the ETA derived from it — reflects where the
+        drone is *now* rather than what the database last recorded.
+
+        Unlike the other methods this deliberately does **not** use the request-scoped session (``self.db``): a tracking stream
+        outlives the request that started it, so each tick opens its own short-lived session (as the background tasks do)
+        instead of pinning a pooled database connection open for the whole stream. It likewise owns the Redis client it reads
+        positions through and closes it when the stream ends.
+        """
+        interval = settings.ORDER_TRACK_INTERVAL_SECONDS
+        deadline = time.monotonic() + settings.ORDER_TRACK_MAX_SECONDS
+        client = redis.Redis(connection_pool=redis_pool)
+        try:
+            while True:
+                async with SessionLocal() as db:
+                    service = OrderService(db, client)
+                    try:
+                        order = await service._get_visible_order(order_id, requester_id=requester_id, is_admin=is_admin)
+                    except OrderNotFoundError:
+                        return  # order vanished (or access revoked) — end the stream
+                    drone = await service._active_drone_for_order(order.id)
+                    await service._overlay_cached_location(drone)
+                    eta_seconds = service._estimate_eta_seconds(order, drone)
+                    terminal = order.status in _TERMINAL_ORDER_STATUSES
+                yield order, drone, eta_seconds
+                if terminal:
+                    return
+                # Bound the stream so an order that never reaches a terminal state can't
+                # hold the connection open forever; clients may reconnect to keep following.
+                if time.monotonic() >= deadline:
+                    return
+                await asyncio.sleep(interval)
+        finally:
+            await client.aclose()
 
     async def list_orders(
         self,
@@ -338,6 +406,9 @@ class OrderService:
         return order
 
 
-async def get_order_service(db: Annotated[AsyncSession, Depends(get_db)]) -> OrderService:
+async def get_order_service(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+) -> OrderService:
     """FastAPI dependency providing a request-scoped :class:`OrderService`."""
-    return OrderService(db)
+    return OrderService(db, redis_client)

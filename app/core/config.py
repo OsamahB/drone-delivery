@@ -55,6 +55,20 @@ class Settings(BaseSettings):
     # Assumed cruising speed of a drone, used to estimate delivery ETAs.
     DRONE_SPEED_KMPH: float = 60.0
 
+    # Drone heartbeats cache the latest position in Redis instead of writing the
+    # database on every beat. A drone's last position is flushed to Postgres only
+    # once it has gone DRONE_LOCATION_STALE_SECONDS without a new heartbeat; a
+    # background sweeper does the flushing every DRONE_LOCATION_SWEEP_SECONDS.
+    DRONE_LOCATION_STALE_SECONDS: int = 2 * 60
+    DRONE_LOCATION_SWEEP_SECONDS: int = 60
+
+    # How often the order-tracking stream emits a fresh location snapshot.
+    ORDER_TRACK_INTERVAL_SECONDS: float = 2.0
+    # Hard cap on a single tracking stream's lifetime, so an order that never reaches a
+    # terminal state (e.g. a PENDING order no drone ever takes) can't hold a connection
+    # open indefinitely. Clients may reconnect to keep following.
+    ORDER_TRACK_MAX_SECONDS: float = 30 * 60
+
     @computed_field  # type: ignore[prop-decorator]
     @property
     def cors_origins(self) -> list[str]:

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
@@ -55,6 +55,43 @@ class OrderRead(BaseModel):
             destination=GeoPoint(lat=order.dropoff_lat, lng=order.dropoff_lng),
             status=order.status,
             created_at=order.created_at,
+        )
+
+
+class OrderTrackingEvent(BaseModel):
+    """One tick of an order-tracking stream: where the assigned drone is right now.
+
+    Emitted repeatedly over a Server-Sent Events stream while the order is in flight, so a client can follow the drone live
+    without re-requesting the order.
+    """
+
+    order_id: UUID
+    order_status: OrderStatus
+    current_location: GeoPoint | None = Field(
+        default=None,
+        description="Live position of the drone working this order, if one is assigned.",
+    )
+    eta_seconds: float | None = Field(
+        default=None,
+        description="Estimated seconds until delivery, or null if not in flight.",
+    )
+    timestamp: datetime = Field(description="When this snapshot was produced (UTC).")
+
+    @classmethod
+    def from_models(
+        cls,
+        order: Order,
+        *,
+        current_location: GeoPoint | None = None,
+        eta_seconds: float | None = None,
+    ) -> "OrderTrackingEvent":
+        """Build a tracking event from an order plus its freshly-resolved location/ETA."""
+        return cls(
+            order_id=order.id,
+            order_status=order.status,
+            current_location=current_location,
+            eta_seconds=eta_seconds,
+            timestamp=datetime.now(UTC),
         )
 
 

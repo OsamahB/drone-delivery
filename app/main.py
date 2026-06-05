@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -9,6 +10,7 @@ from app.core.config import settings
 from app.core.database import engine
 from app.core.logging import configure_logging, get_logger
 from app.core.redis import redis_pool
+from app.modules.drones.location_cache import flush_all_locations, run_location_sweeper
 
 logger = get_logger(__name__)
 
@@ -16,13 +18,31 @@ logger = get_logger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Manage resources tied to the application lifecycle."""
-    # Startup: connections are created lazily by the pools.
+    # Startup: connections are created lazily by the pools. Start the background
+    # sweeper that flushes drones' cached heartbeat positions to the database.
     logger.info("Starting %s (environment=%s)", settings.PROJECT_NAME, settings.ENVIRONMENT)
-    yield
-    # Shutdown: release database and Redis connections cleanly.
-    logger.info("Shutting down %s", settings.PROJECT_NAME)
-    await engine.dispose()
-    await redis_pool.disconnect()
+    sweeper = asyncio.create_task(run_location_sweeper())
+    try:
+        yield
+    finally:
+        # Shutdown: stop the sweeper, persist any positions still held in Redis so a
+        # restart doesn't lose them, then release database and Redis connections.
+        logger.info("Shutting down %s", settings.PROJECT_NAME)
+        sweeper.cancel()
+        try:
+            await sweeper
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Location sweeper exited with an error")
+        try:
+            flushed = await flush_all_locations()
+            if flushed:
+                logger.info("Flushed %d cached drone location(s) on shutdown", flushed)
+        except Exception:
+            logger.exception("Failed to flush cached drone locations on shutdown")
+        await engine.dispose()
+        await redis_pool.disconnect()
 
 
 def create_app() -> FastAPI:
